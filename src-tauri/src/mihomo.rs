@@ -1,11 +1,12 @@
 //! Talks to a running mihomo core (Mihomo Party / Clash Party, Clash Verge Rev, plain mihomo)
 //! through its external controller: a named pipe or a TCP address.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
@@ -88,6 +89,38 @@ fn config_cache() -> &'static Mutex<Option<ConfigCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Returns true if a parsed YAML document actually looks like a mihomo runtime config (not a GUI app config
+/// like Clash Party's portable `data\config.yaml`).
+fn looks_like_mihomo_config(doc: &serde_yaml::Value) -> bool {
+    let Some(map) = doc.as_mapping() else { return false };
+    [
+        "proxies",
+        "proxy-groups",
+        "rules",
+        "mixed-port",
+        "port",
+        "socks-port",
+        "external-controller",
+        "tun",
+        "mode",
+        "rule-providers",
+    ]
+    .iter()
+    .any(|k| map.contains_key(serde_yaml::Value::String((*k).into())))
+}
+
+/// Prefer explicit runtime config paths (`work/config.yaml`, `clash-verge.yaml`) over ambiguous `data/config.yaml`.
+fn config_path_priority(p: &Path) -> u8 {
+    let s = p.to_string_lossy().to_ascii_lowercase();
+    if s.ends_with(r"\work\config.yaml") || s.ends_with(r"\clash-verge.yaml") {
+        2
+    } else if s.ends_with(r"\data\config.yaml") {
+        0
+    } else {
+        1
+    }
+}
+
 /// Reads the newest existing core config among the known client locations, cached by (path, mtime, len).
 pub fn read_config() -> CoreConfig {
     let mut files: Vec<(PathBuf, SystemTime, u64)> = config_candidates()
@@ -100,7 +133,11 @@ pub fn read_config() -> CoreConfig {
             Some((p, meta.modified().ok()?, meta.len()))
         })
         .collect();
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by(|a, b| {
+        config_path_priority(&b.0)
+            .cmp(&config_path_priority(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
+    });
     for (p, mtime, len) in files {
         if let Ok(guard) = config_cache().lock() {
             if let Some((cp, cm, clen, cached)) = guard.as_ref() {
@@ -111,6 +148,9 @@ pub fn read_config() -> CoreConfig {
         }
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) else { continue };
+        if !looks_like_mihomo_config(&doc) {
+            continue;
+        }
         let get = |k: &str| doc.get(k);
         let ctl = yaml_scalar(get("external-controller")).and_then(|s| normalize_controller_tcp(&s));
         let cfg = CoreConfig {
@@ -446,76 +486,104 @@ struct PipeJob {
     path: String,
     body: Option<String>,
     secret: Option<String>,
+    timeout: Duration,
     reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
 }
 
-fn pipe_pool() -> &'static Mutex<Vec<mpsc::SyncSender<PipeJob>>> {
-    static POOL: OnceLock<Mutex<Vec<mpsc::SyncSender<PipeJob>>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::new()))
+struct PipeQueue {
+    jobs: VecDeque<PipeJob>,
+    idle: usize,
 }
 
-fn spawn_pipe_worker(first_job: PipeJob) -> bool {
+fn pipe_queue() -> &'static (Mutex<PipeQueue>, Condvar) {
+    static Q: OnceLock<(Mutex<PipeQueue>, Condvar)> = OnceLock::new();
+    Q.get_or_init(|| {
+        (
+            Mutex::new(PipeQueue {
+                jobs: VecDeque::new(),
+                idle: 0,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+fn run_pipe_job(job: PipeJob) {
+    let deadline = Instant::now() + job.timeout;
+    let res = OverlappedPipe::open(&job.pipe_path, deadline)
+        .map_err(|e| e.to_string())
+        .and_then(|pipe| exchange(pipe, &job.method, &job.path, job.body.as_deref(), job.secret.as_deref()));
+    let _ = job.reply.send(res);
+}
+
+fn maybe_spawn_pipe_worker() {
     if PIPE_WORKERS
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
         .is_err()
     {
-        return false;
+        return;
     }
-    let (tx, rx) = mpsc::sync_channel::<PipeJob>(0);
-    std::thread::spawn(move || {
+    std::thread::spawn(|| {
         let _guard = PipeWorkerGuard;
         crate::perf::tick("mihomo");
-        let run_one = |job: PipeJob| {
-            let deadline = Instant::now() + Duration::from_millis(2400);
-            let res = OverlappedPipe::open(&job.pipe_path, deadline)
-                .map_err(|e| e.to_string())
-                .and_then(|pipe| exchange(pipe, &job.method, &job.path, job.body.as_deref(), job.secret.as_deref()));
-            let _ = job.reply.send(res);
-        };
-        run_one(first_job);
+        let (lock, cvar) = pipe_queue();
         loop {
-            {
-                let mut pool = pipe_pool().lock().unwrap();
-                if pool.len() >= 2 {
-                    break;
+            let job = {
+                let mut q = lock.lock().unwrap();
+                if let Some(j) = q.jobs.pop_front() {
+                    j
+                } else {
+                    q.idle += 1;
+                    let (mut g, res) = cvar.wait_timeout(q, Duration::from_secs(30)).unwrap();
+                    g.idle = g.idle.saturating_sub(1);
+                    match g.jobs.pop_front() {
+                        Some(j) => j,
+                        None if res.timed_out() => break,
+                        None => continue,
+                    }
                 }
-                pool.push(tx.clone());
-            }
-            match rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(job) => run_one(job),
-                Err(_) => break,
-            }
+            };
+            run_pipe_job(job);
         }
     });
-    true
 }
 
-fn pipe_request(pipe_path: &str, method: &str, path: &str, body: Option<&str>, secret: Option<&str>) -> Result<Vec<u8>, String> {
-    const TIMEOUT: Duration = Duration::from_millis(2500);
+fn pipe_request(
+    pipe_path: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    secret: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    let mut job = Some(PipeJob {
+    let io_timeout = timeout.saturating_sub(Duration::from_millis(100)).max(Duration::from_millis(500));
+    let job = PipeJob {
         pipe_path: pipe_path.to_string(),
         method: method.to_string(),
         path: path.to_string(),
         body: body.map(str::to_string),
         secret: secret.map(str::to_string),
+        timeout: io_timeout,
         reply: reply_tx,
-    });
-    // Reuse an idle pipe worker thread first (avoids 3600+ CreateThread syscalls/hour on 1Hz ticks)
-    loop {
-        let tx = pipe_pool().lock().unwrap().pop();
-        let Some(tx) = tx else { break };
-        match tx.try_send(job.take().unwrap()) {
-            Ok(()) => break,
-            Err(mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j)) => job = Some(j),
-        }
-    }
-    if let Some(j) = job {
-        if !spawn_pipe_worker(j) {
+    };
+    let (lock, cvar) = pipe_queue();
+    {
+        let mut q = lock.lock().unwrap();
+        if q.jobs.len() >= 16 {
             return Err("too many blocked pipe requests".into());
         }
+        q.jobs.push_back(job);
+        let need_spawn = q.idle == 0;
+        if need_spawn {
+            drop(q);
+            maybe_spawn_pipe_worker();
+            cvar.notify_one();
+        } else {
+            cvar.notify_one();
+        }
     }
-    match reply_rx.recv_timeout(TIMEOUT) {
+    match reply_rx.recv_timeout(timeout) {
         Ok(res) => res,
         Err(_) => Err("pipe timeout".into()),
     }
@@ -525,21 +593,51 @@ pub fn get(ctl: &Controller, path: &str, secret: Option<&str>) -> Result<Vec<u8>
     request(ctl, "GET", path, None, secret)
 }
 
+pub fn get_with_timeout(ctl: &Controller, path: &str, secret: Option<&str>, timeout: Duration) -> Result<Vec<u8>, String> {
+    request_with_timeout(ctl, "GET", path, None, secret, timeout)
+}
+
 pub fn request(ctl: &Controller, method: &str, path: &str, body: Option<&str>, secret: Option<&str>) -> Result<Vec<u8>, String> {
+    request_with_timeout(ctl, method, path, body, secret, Duration::from_millis(2500))
+}
+
+pub fn request_with_timeout(
+    ctl: &Controller,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    secret: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     match ctl {
-        Controller::Pipe(p) => pipe_request(p, method, path, body, secret),
+        Controller::Pipe(p) => pipe_request(p, method, path, body, secret, timeout),
         Controller::Tcp(a) => {
-            let addr: std::net::SocketAddr = a
-                .parse()
-                .or_else(|_| {
-                    std::net::ToSocketAddrs::to_socket_addrs(a.as_str())
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut i| i.next().ok_or_else(|| "no addr".to_string()))
-                })
-                .map_err(|e: String| e)?;
-            let s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(|e| e.to_string())?;
+            let mut addrs: Vec<std::net::SocketAddr> = match a.parse() {
+                Ok(sa) => vec![sa],
+                Err(_) => std::net::ToSocketAddrs::to_socket_addrs(a.as_str())
+                    .map_err(|e| e.to_string())?
+                    .collect(),
+            };
+            if addrs.is_empty() {
+                return Err("no addr".into());
+            }
+            // Prefer IPv4 loopback first so `localhost` doesn't fail on `[::1]` when mihomo binds 127.0.0.1
+            addrs.sort_by_key(|sa| if sa.is_ipv4() { 0 } else { 1 });
+            let mut last_err = String::from("connect failed");
+            let mut stream = None;
+            for addr in addrs {
+                match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+                    Ok(s) => {
+                        stream = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+            let s = stream.ok_or(last_err)?;
+            let read_to = timeout.max(Duration::from_secs(10));
             let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = s.set_read_timeout(Some(read_to));
             exchange(s, method, path, body, secret)
         }
     }

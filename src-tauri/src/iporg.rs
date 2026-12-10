@@ -95,14 +95,20 @@ fn save() {
     }
 }
 
-/// Cached answer that is still fresh (a failed one only for RETRY_MS).
+fn is_quota_error(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    l.contains("limit") || l.contains("quota") || l.contains("exhaust") || l.contains("429") || l.contains("denied")
+}
+
+/// Cached answer that is still fresh (a failed or partial one only for RETRY_MS, unless rate-limited).
 pub fn cached(ip: &str) -> Option<IpOrg> {
     let key = norm_ip(ip);
     let now = crate::now_ms();
     let c = cache().lock().unwrap();
     let lang = crate::i18n::lang();
     let v = c.ips.get(&key).or_else(|| c.ips.get(ip)).filter(|v| v.v == VERSION && v.lang == lang)?;
-    let ttl = if v.src.is_empty() { RETRY_MS } else { TTL_MS };
+    let partial_retry = v.src.is_empty() || v.error.as_deref().map(|e| !is_quota_error(e)).unwrap_or(false);
+    let ttl = if partial_retry { RETRY_MS } else { TTL_MS };
     (now.saturating_sub(v.at) < ttl).then(|| v.clone())
 }
 
@@ -143,7 +149,10 @@ async fn get_json(c: &reqwest::Client, url: &str) -> Result<serde_json::Value, S
 }
 
 /// Chinese name of a mainland carrier from its ASN or English name.
-fn cn_carrier(asn: Option<u32>, names: &str) -> Option<&'static str> {
+/// When `known_cn` is false (country code unknown), only authoritative CN ASNs or explicit China
+/// carrier names match so overseas ISPs ("British Telecommunications", "Comcast Cable", "SK Telecom")
+/// are never mislabeled as Chinese carriers.
+fn cn_carrier(asn: Option<u32>, names: &str, known_cn: bool) -> Option<&'static str> {
     if let Some(a) = asn {
         match a {
             4837 | 4808 | 9929 | 10099 | 17621 | 17622 | 17623 | 17816 | 9800 | 135061 => return Some("中国联通"),
@@ -157,18 +166,19 @@ fn cn_carrier(asn: Option<u32>, names: &str) -> Option<&'static str> {
     }
     let n = names.to_ascii_lowercase();
     let has = |k: &str| n.contains(k);
-    if has("unicom") || has("china169") || has("cnc group") || has("cncgroup") {
-        Some("中国联通")
-    } else if has("chinanet") || has("telecom") {
-        Some("中国电信")
+    // Check specific carriers (Tietong / Mobile / Broadcast / CERNET) BEFORE generic "telecom".
+    if has("tietong") || has("railcom") {
+        Some("中国铁通")
     } else if has("china mobile") || has("cmnet") || has("chinamobile") {
         Some("中国移动")
-    } else if has("tietong") || has("railcom") {
-        Some("中国铁通")
-    } else if has("cernet") || has("education") {
-        Some("中国教育网")
-    } else if has("broadcast") || has("cable") || has("cbn") {
+    } else if has("china unicom") || has("china169") || has("cnc group") || has("cncgroup") || (known_cn && has("unicom")) {
+        Some("中国联通")
+    } else if has("china broadcast") || (known_cn && (has("broadcast") || has("cable") || has("cbn"))) {
         Some("中国广电")
+    } else if has("cernet") || (known_cn && has("education")) {
+        Some("中国教育网")
+    } else if has("china telecom") || has("chinanet") || (known_cn && has("telecom")) {
+        Some("中国电信")
     } else if has("great wall") || has("gwbn") {
         Some("长城宽带")
     } else if has("dr.peng") || has("pengboshi") {
@@ -405,8 +415,9 @@ pub async fn lookup_ex(ip: &str, proxy_port: Option<u16>, is_direct: bool) -> Ip
     }
     if matches!(cc.as_deref(), Some("CN") | None) {
         names.push_str(&format!(" {} {}", out.isp.clone().unwrap_or_default(), out.org.clone().unwrap_or_default()));
-        if cc.as_deref() == Some("CN") || (is_direct && cc.is_none()) {
-            out.carrier = cn_carrier(asn, &names).map(crate::i18n::t);
+        let known_cn = cc.as_deref() == Some("CN");
+        if known_cn || (is_direct && cc.is_none()) {
+            out.carrier = cn_carrier(asn, &names, known_cn).map(crate::i18n::t);
             if cc.is_none() && out.carrier.is_some() {
                 cc = Some("CN".into());
             }

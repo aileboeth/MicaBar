@@ -100,8 +100,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp_os);
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;

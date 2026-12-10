@@ -7,10 +7,10 @@
 //! never filtered, so a program using the system proxy is stopped by a REJECT rule in the core
 //! when exit control is on).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,35 @@ struct Book {
 }
 
 static BOOK: Mutex<Option<Book>> = Mutex::new(None);
+
+#[derive(Default)]
+struct ReblockTracker {
+    in_flight: HashSet<String>,
+    retry_after: HashMap<String, u64>,
+}
+
+fn reblock_tracker() -> &'static Mutex<ReblockTracker> {
+    static T: OnceLock<Mutex<ReblockTracker>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(ReblockTracker::default()))
+}
+
+#[derive(Clone, Debug)]
+pub struct ReblockRequest {
+    pub key: String,
+    pub old_path: String,
+    pub old_rule: String,
+    pub new_path: String,
+    pub core_rule: String,
+}
+
+struct InFlightGuard(String);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut t) = reblock_tracker().lock() {
+            t.in_flight.remove(&self.0);
+        }
+    }
+}
 
 fn file() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
@@ -188,19 +217,20 @@ fn skip(path: &str) -> bool {
 }
 
 /// One sighting per collector round: (name, path, destination) of programs with a connection
-/// to a public address. Returns the programs that are new.
-pub fn observe(seen: &[(String, String, String)]) -> Vec<Known> {
+/// to a public address. Returns `(new_programs, blocked_apps_needing_path_reblock)`.
+pub fn observe(seen: &[(String, String, String)]) -> (Vec<Known>, Vec<ReblockRequest>) {
     if !crate::settings::bool_at("firstNet.on", true) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let now = now_ms();
     let mut fresh = Vec::new();
-    let mut reblock: Vec<(String, String, String)> = Vec::new();
+    let mut reblock: Vec<ReblockRequest> = Vec::new();
     {
         let mut g = BOOK.lock().unwrap();
-        let Some(b) = g.as_mut() else { return Vec::new() };
+        let Some(b) = g.as_mut() else { return (Vec::new(), Vec::new()) };
         let learning = now < b.learn_until;
         let mut changed = false;
+        let mut tracker = reblock_tracker().lock().unwrap();
         for (name, path, dest) in seen {
             if skip(path) {
                 continue;
@@ -212,7 +242,16 @@ pub fn observe(seen: &[(String, String, String)]) -> Vec<Known> {
                 }
                 k.last = now;
                 if k.blocked && !k.path.eq_ignore_ascii_case(path) {
-                    reblock.push((key, k.path.clone(), path.clone()));
+                    let retry_ok = tracker.retry_after.get(&key).map(|&t| now >= t).unwrap_or(true);
+                    if retry_ok && tracker.in_flight.insert(key.clone()) {
+                        reblock.push(ReblockRequest {
+                            key,
+                            old_path: k.path.clone(),
+                            old_rule: k.rule.clone(),
+                            new_path: path.clone(),
+                            core_rule: k.core_rule.clone(),
+                        });
+                    }
                 }
                 continue;
             }
@@ -233,6 +272,7 @@ pub fn observe(seen: &[(String, String, String)]) -> Vec<Known> {
             b.apps.insert(key, k);
             changed = true;
         }
+        drop(tracker);
         // keep the book small: evict oldest-seen (`last`) non-blocked entries beyond 2000
         if b.apps.len() > 2000 {
             let mut v: Vec<(String, u64)> = b
@@ -252,33 +292,103 @@ pub fn observe(seen: &[(String, String, String)]) -> Vec<Known> {
             save(b);
         }
     }
-    // Re-apply firewall block outside BOOK lock when a blocked program updated its path.
-    if !reblock.is_empty() {
-        let mut applied = Vec::new();
-        for (key, old_path, new_path) in reblock {
-            match firewall_block(&new_path) {
-                Ok(new_rule) => {
-                    log(format!("firstnet: updated blocked app path {old_path} -> {new_path}"));
-                    applied.push((key, new_path, new_rule));
-                }
-                Err(e) => log(format!("firstnet: re-block {new_path} failed: {e}")),
-            }
+    (fresh, reblock)
+}
+
+/// Applies a queued path-update re-block off the collector thread.
+/// `update_core` is called when the entry had an active Mihomo `core_rule` (args: `old_core_rule`,
+/// `new_path`, returning `Option<String>` new core_rule id); `revert_core` is called if the user
+/// unblocked the app mid-flight after a new core rule was created.
+pub fn apply_reblock<F, R>(req: ReblockRequest, update_core: F, revert_core: R) -> bool
+where
+    F: FnOnce(&str, &str) -> Option<String>,
+    R: FnOnce(&str),
+{
+    let _guard = InFlightGuard(req.key.clone());
+    // Bail out immediately if already unblocked before we touch Windows Firewall.
+    {
+        let g = BOOK.lock().unwrap();
+        let still_blocked = g
+            .as_ref()
+            .and_then(|b| b.apps.get(&req.key))
+            .map(|k| k.blocked)
+            .unwrap_or(false);
+        if !still_blocked {
+            return false;
         }
-        if !applied.is_empty() {
-            let mut g = BOOK.lock().unwrap();
-            if let Some(b) = g.as_mut() {
-                for (key, new_path, new_rule) in applied {
-                    if let Some(k) = b.apps.get_mut(&key) {
-                        k.exe = exe_of(&new_path);
-                        k.path = new_path;
-                        k.rule = new_rule;
+    }
+    let new_rule = match firewall_block(&req.new_path) {
+        Ok(r) => r,
+        Err(e) => {
+            log(format!("firstnet: re-block {} failed: {e}", req.new_path));
+            if let Ok(mut t) = reblock_tracker().lock() {
+                t.retry_after.insert(req.key.clone(), now_ms() + 60_000);
+            }
+            return false;
+        }
+    };
+    // Verify the user didn't unblock mid-flight while netsh was running.
+    let still_blocked = {
+        let g = BOOK.lock().unwrap();
+        g.as_ref()
+            .and_then(|b| b.apps.get(&req.key))
+            .map(|k| k.blocked)
+            .unwrap_or(false)
+    };
+    if !still_blocked {
+        let _ = firewall_unblock(&new_rule, &req.new_path);
+        return false;
+    }
+    if !req.old_rule.is_empty() && req.old_rule != new_rule {
+        let _ = firewall_unblock(&req.old_rule, &req.old_path);
+    }
+    let new_core_rule = if !req.core_rule.is_empty() {
+        update_core(&req.core_rule, &req.new_path)
+    } else {
+        None
+    };
+    let mut undo_after_unlock = false;
+    {
+        let mut g = BOOK.lock().unwrap();
+        if let Some(b) = g.as_mut() {
+            if let Some(k) = b.apps.get_mut(&req.key) {
+                if k.blocked {
+                    log(format!("firstnet: updated blocked app path {} -> {}", req.old_path, req.new_path));
+                    k.exe = exe_of(&req.new_path);
+                    k.path = req.new_path.clone();
+                    k.rule = new_rule.clone();
+                    if let Some(ref cr) = new_core_rule {
+                        k.core_rule = cr.clone();
                     }
+                    save(b);
+                } else {
+                    undo_after_unlock = true;
                 }
-                save(b);
+            } else {
+                undo_after_unlock = true;
             }
         }
     }
-    fresh
+    if undo_after_unlock {
+        let _ = firewall_unblock(&new_rule, &req.new_path);
+        if let Some(cr) = new_core_rule {
+            revert_core(&cr);
+        }
+        false
+    } else {
+        if let Ok(mut t) = reblock_tracker().lock() {
+            t.retry_after.remove(&req.key);
+        }
+        true
+    }
+}
+
+/// Clears any in-flight marker and sets retry backoff when re-block is skipped (e.g. non-admin).
+pub fn defer_reblock(req: &ReblockRequest, delay_ms: u64) {
+    if let Ok(mut t) = reblock_tracker().lock() {
+        t.in_flight.remove(&req.key);
+        t.retry_after.insert(req.key.clone(), now_ms() + delay_ms);
+    }
 }
 
 /// Programs that got a note (newest first), for the guard page.
@@ -322,8 +432,9 @@ pub fn firewall_warning() -> Option<String> {
     }
 }
 
-fn rule_name(exe: &str) -> String {
-    format!("MicaBar 禁止联网 - {exe}")
+fn rule_name(path: &str) -> String {
+    let exe = exe_of(path);
+    format!("MicaBar 禁止联网 - {exe} [{}]", crate::guard::path_hash8(path))
 }
 
 fn netsh(args: &[String]) -> Result<(), String> {
@@ -340,8 +451,15 @@ fn netsh(args: &[String]) -> Result<(), String> {
 
 /// Firewall: no outgoing traffic at all for the program. Returns the rule name.
 pub fn firewall_block(path: &str) -> Result<String, String> {
-    let name = rule_name(&exe_of(path));
-    let _ = firewall_unblock(&name, path);
+    let name = rule_name(path);
+    let _ = netsh(&[
+        "advfirewall".into(),
+        "firewall".into(),
+        "delete".into(),
+        "rule".into(),
+        format!("name={name}"),
+        format!("program={path}"),
+    ]);
     netsh(&[
         "advfirewall".into(),
         "firewall".into(),
@@ -371,25 +489,36 @@ pub fn firewall_unblock(name: &str, path: &str) -> Result<(), String> {
     if r.is_ok() {
         return Ok(());
     }
-    let r2 = netsh(&[
-        "advfirewall".into(),
-        "firewall".into(),
-        "delete".into(),
-        "rule".into(),
-        format!("name={name}"),
-    ]);
-    if r2.is_ok() || !crate::guard::firewall_rule_exists(name) {
-        Ok(())
-    } else {
-        r
+    // Only fall back to bare-name deletion for path-hashed unique names; never delete an unhashed
+    // legacy name without `program=` lest it collide with another blocked binary of the same exe.
+    let is_hashed = name.ends_with(']') && name.contains(" [");
+    if is_hashed {
+        let r2 = netsh(&[
+            "advfirewall".into(),
+            "firewall".into(),
+            "delete".into(),
+            "rule".into(),
+            format!("name={name}"),
+        ]);
+        if r2.is_ok() || !crate::guard::firewall_rule_exists(name) {
+            return Ok(());
+        }
+    } else if !crate::guard::firewall_rule_exists(name) {
+        return Ok(());
     }
+    r
 }
 
 /// Records the block / unblock in the book.
 pub fn set_blocked(path: &str, blocked: bool, rule: &str, core_rule: &str) {
+    let key = norm(path);
+    if !blocked {
+        if let Ok(mut t) = reblock_tracker().lock() {
+            t.retry_after.remove(&key);
+        }
+    }
     let mut g = BOOK.lock().unwrap();
     let Some(b) = g.as_mut() else { return };
-    let key = norm(path);
     let e = b.apps.entry(key).or_insert_with(|| Known { name: exe_of(path), exe: exe_of(path), path: path.into(), first: now_ms(), fresh: true, ..Default::default() });
     e.blocked = blocked;
     e.allowed = !blocked;

@@ -234,25 +234,50 @@ pub fn start(app: AppHandle, ws: Arc<WinState>, glass: crate::glass::FrameChanne
             }
             log(line);
 
-            let idle = !ws.expanded.load(Ordering::SeqCst)
-                && !ws.edit.load(Ordering::SeqCst)
-                && !ws.grab.load(Ordering::SeqCst)
-                && !ws.tour.load(Ordering::SeqCst);
+            let is_idle = || {
+                !ws.expanded.load(Ordering::SeqCst)
+                    && !ws.edit.load(Ordering::SeqCst)
+                    && !ws.grab.load(Ordering::SeqCst)
+                    && !ws.tour.load(Ordering::SeqCst)
+                    && !ws.noting.load(Ordering::SeqCst)
+                    && !ws.game.load(Ordering::SeqCst)
+                    && app.get_webview_window("manager").is_none()
+            };
+            let idle = is_idle();
             match evaluate_wv_memory(max_wv_mb, idle, &mut high_wv_streak) {
                 WvMemAction::PulseLow => {
                     log(format!("perf: high WebView2 memory ({max_wv_mb}M); pulsing LOW memory target"));
                     crate::window_ctl::pulse_webview_memory_low(&app);
                 }
                 WvMemAction::Reload => {
-                    log(format!(
-                        "perf: WebView2 renderer stuck at {max_wv_mb}M; reloading island webview to reclaim memory"
-                    ));
-                    crate::glass::set_channel(&glass, None);
-                    if let Some(w) = app.get_webview_window("main") {
-                        ws.mem_is_low.store(false, Ordering::SeqCst);
-                        crate::window_ctl::schedule_mem_low(&ws, 5000, false);
-                        let _ = w.eval("location.reload()");
-                    }
+                    let app_r = app.clone();
+                    let ws_r = ws.clone();
+                    let glass_r = glass.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let still_idle = !ws_r.expanded.load(Ordering::SeqCst)
+                            && !ws_r.edit.load(Ordering::SeqCst)
+                            && !ws_r.grab.load(Ordering::SeqCst)
+                            && !ws_r.tour.load(Ordering::SeqCst)
+                            && !ws_r.noting.load(Ordering::SeqCst)
+                            && !ws_r.game.load(Ordering::SeqCst)
+                            && app_r.get_webview_window("manager").is_none();
+                        if !still_idle {
+                            return;
+                        }
+                        log(format!(
+                            "perf: WebView2 renderer stuck at {max_wv_mb}M; reloading island webview to reclaim memory"
+                        ));
+                        crate::glass::set_channel(&glass_r, None);
+                        ws_r.noting.store(false, Ordering::SeqCst);
+                        ws_r.glass_inactive.store(false, Ordering::SeqCst);
+                        ws_r.glass_state_reported.store(false, Ordering::SeqCst);
+                        if let Some(w) = app_r.get_webview_window("main") {
+                            ws_r.mem_is_low.store(false, Ordering::SeqCst);
+                            crate::window_ctl::set_webview_memory_low(&w, false);
+                            crate::window_ctl::schedule_mem_low(&ws_r, 5000, false);
+                            let _ = w.eval("location.reload()");
+                        }
+                    });
                 }
                 WvMemAction::None => {}
             }

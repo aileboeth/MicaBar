@@ -214,25 +214,57 @@ pub fn is_virtual_nic(a: &ipconfig::Adapter) -> bool {
     .any(|k| both.contains(k))
 }
 
+const NON_PROXY_VPN_MARKERS: &[&str] = &[
+    "teredo",
+    "tap-windows",
+    "tailscale",
+    "wireguard",
+    "zerotier",
+    "openvpn",
+    "nordlynx",
+    "proton",
+    "fortinet",
+    "cisco",
+    "anyconnect",
+    "sangfor",
+    "radmin",
+    "hamachi",
+    "mullvad",
+    "cloudflarewarp",
+    "cloudflare warp",
+    "outline",
+];
+
+/// Non-proxy VPN / mesh / overlay adapters (Tailscale, ZeroTier, WireGuard, OpenVPN, Radmin…) or
+/// generic Wintun adapters that must never hijack physical uplink / dial-up detection.
+/// Explicitly preserves `IfType::Ppp` / `Wwanpp` / Ethernet / Wi-Fi for dial-up/PPPoE/cellular.
+pub fn is_overlay_or_vpn(a: &ipconfig::Adapter) -> bool {
+    let both = format!("{} {}", a.friendly_name(), a.description()).to_ascii_lowercase();
+    if NON_PROXY_VPN_MARKERS.iter().any(|k| both.contains(k)) {
+        return true;
+    }
+    if matches!(a.if_type(), ipconfig::IfType::Tunnel) {
+        return true;
+    }
+    looks_like_generic_tun(a)
+}
+
+/// Generic Wintun / `utun` / `tun0` adapters (plain mihomo and sing-box defaults), excluding
+/// known non-proxy VPNs. Callers should combine this with `core_running || client.is_some()` when
+/// treating it as an active proxy TUN (while always excluding it from physical NIC selection).
+pub fn looks_like_generic_tun(a: &ipconfig::Adapter) -> bool {
+    let name = a.friendly_name().to_ascii_lowercase();
+    let desc = a.description().to_ascii_lowercase();
+    let both = format!("{name} {desc}");
+    if NON_PROXY_VPN_MARKERS.iter().any(|k| both.contains(k)) {
+        return false;
+    }
+    desc.contains("wintun") || name == "utun" || name.starts_with("utun") || name == "tun0" || name.starts_with("sing-tun")
+}
+
 pub fn looks_like_tun(a: &ipconfig::Adapter) -> bool {
     let both = format!("{} {}", a.friendly_name(), a.description()).to_ascii_lowercase();
-    let non_proxy_vpn = [
-        "teredo",
-        "tap-windows",
-        "tailscale",
-        "wireguard",
-        "zerotier",
-        "openvpn",
-        "nordlynx",
-        "proton",
-        "fortinet",
-        "cisco",
-        "anyconnect",
-        "sangfor",
-        "radmin",
-        "hamachi",
-    ];
-    if non_proxy_vpn.iter().any(|k| both.contains(k)) {
+    if NON_PROXY_VPN_MARKERS.iter().any(|k| both.contains(k)) {
         return false;
     }
     let markers = [
@@ -254,7 +286,7 @@ pub fn looks_like_tun(a: &ipconfig::Adapter) -> bool {
         || both.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "meta")
 }
 
-fn usable_ipv4(a: &ipconfig::Adapter) -> Option<IpAddr> {
+pub(crate) fn usable_ipv4(a: &ipconfig::Adapter) -> Option<IpAddr> {
     a.ip_addresses().iter().find_map(|i| match i {
         IpAddr::V4(v) if !v.is_loopback() && !v.is_link_local() && !v.is_unspecified() => {
             let o = v.octets();
@@ -269,9 +301,35 @@ fn usable_ipv4(a: &ipconfig::Adapter) -> Option<IpAddr> {
 }
 
 fn uplink_without_gateway_in(ads: &[ipconfig::Adapter]) -> Option<(String, IpAddr)> {
-    ads.iter()
-        .filter(|a| a.oper_status() == ipconfig::OperStatus::IfOperStatusUp && !looks_like_tun(a) && !is_virtual_nic(a))
-        .find_map(|a| Some((a.friendly_name().to_string(), usable_ipv4(a)?)))
+    let mut best: Option<(u8, u32, String, IpAddr)> = None;
+    for a in ads {
+        if a.oper_status() != ipconfig::OperStatus::IfOperStatusUp
+            || looks_like_tun(a)
+            || is_virtual_nic(a)
+            || is_overlay_or_vpn(a)
+        {
+            continue;
+        }
+        let Some(ip) = usable_ipv4(a) else { continue };
+        // Prefer real PPP / Ethernet / Wi-Fi adapters over generic/virtual interface types
+        let tier: u8 = if matches!(
+            a.if_type(),
+            ipconfig::IfType::Ppp | ipconfig::IfType::EthernetCsmacd | ipconfig::IfType::Ieee80211
+        ) {
+            0
+        } else {
+            1
+        };
+        let metric = a.ipv4_metric();
+        if best
+            .as_ref()
+            .map(|b| (tier, metric) < (b.0, b.1))
+            .unwrap_or(true)
+        {
+            best = Some((tier, metric, a.friendly_name().to_string(), ip));
+        }
+    }
+    best.map(|(_, _, n, ip)| (n, ip))
 }
 
 /// The real uplink: an up, non-TUN, non-virtual adapter with an IPv4 default gateway (lowest metric wins).
@@ -281,7 +339,11 @@ pub fn physical_ipv4() -> Option<(String, IpAddr)> {
     let ads = ipconfig::get_adapters().ok()?;
     let mut best: Option<(u32, String, IpAddr)> = None;
     for a in &ads {
-        if a.oper_status() != ipconfig::OperStatus::IfOperStatusUp || looks_like_tun(a) || is_virtual_nic(a) {
+        if a.oper_status() != ipconfig::OperStatus::IfOperStatusUp
+            || looks_like_tun(a)
+            || is_virtual_nic(a)
+            || is_overlay_or_vpn(a)
+        {
             continue;
         }
         if !a.gateways().iter().any(|g| g.is_ipv4() && !g.is_unspecified()) {
@@ -303,20 +365,25 @@ pub fn uplink_without_gateway() -> Option<(String, IpAddr)> {
     uplink_without_gateway_in(&ads)
 }
 
-    #[allow(dead_code)]
+#[allow(dead_code)]
 pub fn tun_adapter() -> Option<String> {
     let ads = ipconfig::get_adapters().ok()?;
+    let mut generic: Option<String> = None;
     for a in ads {
         if a.oper_status() != ipconfig::OperStatus::IfOperStatusUp {
             continue;
         }
         let name = a.friendly_name().to_string();
         let desc = a.description().to_string();
+        let label = if desc.is_empty() || desc == name { name } else { format!("{name} ({desc})") };
         if looks_like_tun(&a) {
-            return Some(if desc.is_empty() || desc == name { name } else { format!("{name} ({desc})") });
+            return Some(label);
+        }
+        if generic.is_none() && looks_like_generic_tun(&a) {
+            generic = Some(label);
         }
     }
-    None
+    generic
 }
 
 /// Subscribes once to Windows IP interface and unicast IP address change notifications

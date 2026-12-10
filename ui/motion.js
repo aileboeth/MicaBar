@@ -145,6 +145,8 @@ const PRESS_SEL = "button:not(.no-press), .tile.go, .sp-row, .top-row, [data-pre
   };
   document.addEventListener("pointerup", up, true);
   document.addEventListener("pointercancel", up, true);
+  // released outside the window: let go without the spring
+  window.addEventListener("blur", () => { pressed?.classList.remove("pressing"); pressed = null; });
 })();
 
 // ---------- spring (per millisecond) ----------
@@ -200,13 +202,22 @@ const Sheet = (() => {
     el.classList.toggle("at-full", vis > full() - 4);
   }
 
+  // gen counts openings: a closing spring that finishes only tears down the opening it belongs to,
+  // never a sheet opened again while it was still sliding down
+  let gen = 0;
   function to(target, v = 0) {
     anim?.stop();
-    anim = springTo(() => vis, (x) => { vis = x; paint(); }, target, {
+    const g = gen;
+    let finished = false;
+    const a = springTo(() => vis, (x) => { vis = x; paint(); }, target, {
       v, k: 0.00055, c: 0.042,
-      done: () => { anim = null; if (target === 0) teardown(); },
+      done: () => { finished = true; if (anim === a) anim = null; if (target === 0 && g === gen) teardown(); },
     });
+    // motion off: springTo finishes at once (done already ran), no handle to keep
+    anim = finished ? null : a;
   }
+  // sliding down after close(): counts as closed for the page (Escape and syncs pass through)
+  const closing = () => !!anim && anim.target === 0;
 
   function teardown() {
     const cb = onClose;
@@ -227,8 +238,11 @@ const Sheet = (() => {
     el.focus?.({ preventScroll: true });
   }
 
+  // The previous sheet's onClose runs here, before open() returns: callers set the new sheet's
+  // state after calling open(), so the old cleanup can't wipe it.
   function open(h, html, { onClose: oc, onClick, fit: f = false } = {}) {
-    if (el && host !== h) { anim?.stop(); teardown(); }
+    gen++;
+    if (el && host !== h) { anim?.stop(); anim = null; teardown(); }
     else if (el && onClose) { const prev = onClose; onClose = null; prev(); }
     onClose = oc || null;
     clickFn = onClick || null;
@@ -264,6 +278,8 @@ const Sheet = (() => {
   document.addEventListener("pointerdown", (e) => { held = !!el && el.contains(e.target); }, true);
   document.addEventListener("pointerup", () => { held = false; }, true);
   document.addEventListener("pointercancel", () => { held = false; }, true);
+  // released outside the window: no pointerup ever comes
+  window.addEventListener("blur", () => { held = false; });
 
   function update(html) {
     if (!body || drag || held) return;
@@ -321,7 +337,7 @@ const Sheet = (() => {
   document.addEventListener("pointerup", endDrag);
   document.addEventListener("pointercancel", endDrag);
   document.addEventListener("keydown", (e) => {
-    if (!el) return;
+    if (!el || closing()) return;
     if (e.key === "Tab") {
       const items = [...el.querySelectorAll(FOCUS_SEL)].filter((x) => x.offsetParent !== null);
       if (!items.length) { e.preventDefault(); el.focus({ preventScroll: true }); return; }
@@ -336,10 +352,11 @@ const Sheet = (() => {
       return;
     }
     const menu = document.getElementById("menu");
-    if (e.key === "Escape" && (!menu || menu.hidden)) { close(); e.stopPropagation(); e.preventDefault(); }
+    // Immediate: the page's own Escape handler sits on the same node and would also collapse the island
+    if (e.key === "Escape" && (!menu || menu.hidden)) { close(); e.stopImmediatePropagation(); e.preventDefault(); }
   }, true);
 
-  return { open, update, close, isOpen: () => !!el, body: () => body, relayout: () => paint() };
+  return { open, update, close, isOpen: () => !!el && !closing(), body: () => body, relayout: () => paint() };
 })();
 
 // ---------- card -> page (shared element) ----------

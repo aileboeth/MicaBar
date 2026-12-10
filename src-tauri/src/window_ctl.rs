@@ -86,6 +86,8 @@ pub struct WinState {
     pub reposition_at_ms: AtomicU64,
     /// Mirrors whether the frontend currently renders the glass canvas (`true` = inactive / `.line` / solid).
     pub glass_inactive: AtomicBool,
+    /// True once the frontend has explicitly reported `glassActive` via `set_hit_rects`.
+    pub glass_state_reported: AtomicBool,
     /// Monotonic deadline (`mono_ms()`) to drop/pulse WebView2 memory target to `LOW` (`0` = none).
     pub mem_low_at_ms: AtomicU64,
     /// Tracks whether the island WebView2 memory target is currently set to `LOW`.
@@ -95,13 +97,27 @@ pub struct WinState {
     /// Mirrors the island window's current mouse click-through state so post-`show()` main-thread
     /// resyncs restore the latest `WS_EX_TRANSPARENT | WS_EX_LAYERED` bits.
     pub ignoring: AtomicBool,
+    /// Last placed monitor physical `(width, height)` for detecting same-DPI cross-monitor moves.
+    pub last_mon_size: Mutex<Option<(i32, i32)>>,
     pub hwnd: AtomicIsize,
 }
 
 /// Sets WebView2's native memory usage target level (`ICoreWebView2_19::SetMemoryUsageTargetLevel`).
 /// Gracefully no-ops if the installed WebView2 Runtime does not expose `ICoreWebView2_19`.
 pub fn set_webview_memory_low(w: &WebviewWindow, low: bool) {
+    let ws = w.app_handle().try_state::<Arc<WinState>>().map(|s| s.inner().clone());
     let _ = w.with_webview(move |wv| {
+        if low {
+            if let Some(ref ws) = ws {
+                if !ws.mem_is_low.load(Ordering::SeqCst)
+                    || ws.expanded.load(Ordering::SeqCst)
+                    || ws.edit.load(Ordering::SeqCst)
+                    || ws.grab.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+            }
+        }
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -276,6 +292,12 @@ fn target_monitor() -> Option<Mon> {
     mons.into_iter().nth(idx)
 }
 
+/// Full physical dimensions `(width, height)` of the monitor currently targeted by the island.
+pub fn target_monitor_size() -> Option<(u32, u32)> {
+    let m = target_monitor()?;
+    Some(((m.full.right - m.full.left).max(1) as u32, (m.full.bottom - m.full.top).max(1) as u32))
+}
+
 /// Puts the window against the docked edge of the chosen monitor (bottom: above the taskbar).
 pub fn place_window(w: &WebviewWindow) {
     if let Ok(h) = w.hwnd() {
@@ -288,6 +310,18 @@ pub fn place_window(w: &WebviewWindow) {
     let (ww, wh) = (size.width as i32, size.height as i32);
     let f = m.full;
     let work = m.work;
+    let mon_size = (f.right - f.left, f.bottom - f.top);
+    let mut mon_changed = false;
+    if let Some(ws) = w.app_handle().try_state::<Arc<WinState>>() {
+        if let Ok(mut last) = ws.last_mon_size.lock() {
+            if let Some(prev) = *last {
+                if prev != mon_size {
+                    mon_changed = true;
+                }
+            }
+            *last = Some(mon_size);
+        }
+    }
     let max_x = (f.right - ww).max(f.left);
     let max_y = (f.bottom - wh).max(f.top);
     // position along the edge: start (left / top), centre, end (right / bottom)
@@ -310,12 +344,13 @@ pub fn place_window(w: &WebviewWindow) {
         "right" => (max_x, along_y),
         _ => (along_x, f.top),
     };
-    if let Ok(cur) = w.outer_position() {
-        if cur.x == x && cur.y == y {
-            return;
-        }
+    let need_move = w.outer_position().map(|cur| cur.x != x || cur.y != y).unwrap_or(true);
+    if need_move {
+        let _ = w.set_position(PhysicalPosition::new(x, y));
     }
-    let _ = w.set_position(PhysicalPosition::new(x, y));
+    if mon_changed {
+        let _ = w.app_handle().emit("monitor-changed", serde_json::json!({ "w": mon_size.0, "h": mon_size.1 }));
+    }
 }
 
 /// While the island is grabbed the window spans the whole docked edge of its monitor, so the
@@ -344,11 +379,28 @@ pub fn span_monitor(w: &WebviewWindow) {
     let _ = w.set_position(PhysicalPosition::new(f.left, f.top));
 }
 
+/// Resolves the effective non-island foreground window: if the island itself has keyboard focus
+/// (e.g. `Ctrl+Alt+N` or `#search`), evaluates `fallback_fg` so `game`/`maximized` stay stable.
+unsafe fn effective_foreground(own: isize, fallback_fg: isize) -> HWND {
+    let raw = GetForegroundWindow();
+    if !raw.is_null() && raw as isize != own {
+        return raw;
+    }
+    if fallback_fg != 0 && fallback_fg != own && IsWindow(fallback_fg as HWND) != 0 {
+        fallback_fg as HWND
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
 /// Foreground window maximized on the island's monitor (taskbar still visible).
-fn foreground_is_maximized(own: isize) -> bool {
+fn foreground_is_maximized(own: isize, fallback_fg: isize) -> bool {
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() || own == 0 || fg as isize == own {
+        if own == 0 {
+            return false;
+        }
+        let fg = effective_foreground(own, fallback_fg);
+        if fg.is_null() {
             return false;
         }
         if IsZoomed(fg) == 0 || IsIconic(fg) != 0 || IsWindowVisible(fg) == 0 || cloaked(fg) {
@@ -368,10 +420,13 @@ fn is_maximized_desktop_style(zoomed: bool, style: u32) -> bool {
 
 /// True when the foreground window (on the island's own monitor, not shell/overlay/maximized)
 /// covers its whole monitor.
-fn foreground_is_fullscreen(own: isize) -> bool {
+fn foreground_is_fullscreen(own: isize, fallback_fg: isize) -> bool {
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() || own == 0 || fg as isize == own {
+        if own == 0 {
+            return false;
+        }
+        let fg = effective_foreground(own, fallback_fg);
+        if fg.is_null() {
             return false;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -435,10 +490,10 @@ fn cloaked(h: HWND) -> bool {
 
 /// The foreground window for the log: "exe | class | rect", so a wrong game-mode switch can be
 /// traced to the window that caused it.
-fn describe_foreground() -> String {
+fn describe_foreground(own: isize, fallback_fg: isize) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     unsafe {
-        let fg = GetForegroundWindow();
+        let fg = effective_foreground(own, fallback_fg);
         if fg.is_null() {
             return "none".into();
         }
@@ -574,7 +629,7 @@ fn resync_island_after_show(app: &AppHandle, own: isize, ws: &Arc<WinState>) {
     }
     let ws = ws.clone();
     let _ = app.run_on_main_thread(move || {
-        configure_island_window(own);
+        configure_island_window_initial(own);
         set_click_through(own, ws.ignoring.load(Ordering::SeqCst));
         if !ws.hidden.load(Ordering::SeqCst) {
             raise_topmost(own);
@@ -703,9 +758,12 @@ struct Hover {
     pinned: bool,
     entered: bool,
     press_inside: bool,
+    /// True when the current mouse button press landed on the island while it was solid (not click-through).
+    press_captured: bool,
     btn_prev: bool,
     prev_fg: isize,
     last_fg: isize,
+    last_other_fg: isize,
     fg_desktop: bool,
     was_iconic: bool,
     ignoring: bool,
@@ -725,9 +783,11 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
         pinned: false,
         entered: false,
         press_inside: false,
+        press_captured: false,
         btn_prev: false,
         prev_fg: 0,
         last_fg: 0,
+        last_other_fg: 0,
         fg_desktop: false,
         was_iconic: false,
         ignoring: true,
@@ -806,6 +866,11 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
         }
         // Edge trigger: when foreground switches to the desktop (e.g. Win+D), immediately re-pin topmost.
         let fg = unsafe { GetForegroundWindow() } as isize;
+        if fg != 0 && fg != own {
+            h.last_other_fg = fg;
+        } else if h.last_other_fg != 0 && unsafe { IsWindow(h.last_other_fg as HWND) } == 0 {
+            h.last_other_fg = 0;
+        }
         if fg != h.last_fg {
             h.last_fg = fg;
             let is_desktop = is_desktop_window(fg);
@@ -846,7 +911,7 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
             }
         }
         if n % 33 == 0 {
-            let raw_fs = foreground_is_fullscreen(own);
+            let raw_fs = foreground_is_fullscreen(own, h.last_other_fg);
             if raw_fs {
                 fs_streak = fs_streak.saturating_add(1);
             } else {
@@ -855,8 +920,9 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
             // Require 2 consecutive checks (~1s) to enter game mode; exit immediately on 1 check.
             let fs = if ws.game.load(Ordering::SeqCst) { raw_fs } else { fs_streak >= 2 };
             if ws.game.swap(fs, Ordering::SeqCst) != fs {
-                log(format!("fullscreen foreground: {fs} ({})", describe_foreground()));
+                log(format!("fullscreen foreground: {fs} ({})", describe_foreground(own, h.last_other_fg)));
                 let _ = app.emit("game", fs);
+                crate::sync_audio_viz(&app);
                 if fs {
                     if !ws.expanded.load(Ordering::SeqCst)
                         && !ws.edit.load(Ordering::SeqCst)
@@ -882,7 +948,7 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
                     crate::wake_collector();
                 }
             }
-            let max = !fs && foreground_is_maximized(own);
+            let max = !fs && foreground_is_maximized(own, h.last_other_fg);
             if ws.maximized.swap(max, Ordering::SeqCst) != max {
                 let _ = app.emit("maximized", max);
             }
@@ -969,6 +1035,10 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
         let pressed = (btn && !h.btn_prev) || l.1 || r.1 || m.1;
         if pressed {
             h.press_inside = inside;
+            h.press_captured = !h.ignoring && inside;
+        }
+        if !btn {
+            h.press_captured = false;
         }
         let game = ws.game.load(Ordering::SeqCst);
 
@@ -1060,6 +1130,11 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
         let noting = !expanded && (ws.noting.load(Ordering::SeqCst) || ws.tour.load(Ordering::SeqCst));
         if !expanded && (game || passthrough || !click_mode) && !(noting && !game) {
             capture = false;
+        }
+        // Keep input captured through button release when the press landed while solid (e.g. Alt+grab
+        // if Alt is released mid-hold before pointerup / grab_start arrives).
+        if !expanded && btn && h.press_captured && !game && !passthrough {
+            capture = true;
         }
         // Alt over the collapsed pill makes it solid, so a long press grabs it (not the window below)
         if !expanded && inside && alt && !game && !passthrough {

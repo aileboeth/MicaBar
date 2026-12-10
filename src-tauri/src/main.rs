@@ -229,6 +229,7 @@ struct Snapshot {
     latency: Latency,
     hotkey_ok: bool,
     maximized: bool,
+    game: bool,
     animations: bool,
 }
 
@@ -360,6 +361,17 @@ static SYSTEM_RESUMED: AtomicBool = AtomicBool::new(false);
 static LAST_RESUME_MS: AtomicU64 = AtomicU64::new(0);
 /// Epoch ms when a proxy client was first seen without a local port or TUN (core still starting).
 static PORTLESS_PROXY_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static RESTARTED_COUNTERS: Mutex<Option<speed::Counters>> = Mutex::new(None);
+static CONTROL_TOGGLE_BUSY: AtomicBool = AtomicBool::new(false);
+static GUARD_APPLY_LOCK: Mutex<()> = Mutex::new(());
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+struct FlagReset(&'static AtomicBool);
+impl Drop for FlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 fn collector_wake() -> &'static (Mutex<bool>, Condvar) {
     COLLECTOR_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
@@ -383,7 +395,7 @@ pub(crate) fn on_network_change() {
 
 /// Called on `WM_POWERBROADCAST` resume or wall-clock jump after sleep / hibernate / VM pause.
 pub(crate) fn on_system_resume(why: &str) {
-    let now = now_ms();
+    let now = window_ctl::mono_ms();
     let prev = LAST_RESUME_MS.swap(now, Ordering::SeqCst);
     if prev != 0 && now.saturating_sub(prev) < 3_000 {
         return;
@@ -470,6 +482,7 @@ struct Collector {
     cfg: mihomo::CoreConfig,
     cfg_at: Option<Instant>,
     tun: Option<String>,
+    tun_ips: HashSet<IpAddr>,
     tun_at: Option<Instant>,
     net_sig: Option<String>,
     proxy_sig: Option<String>,
@@ -477,6 +490,8 @@ struct Collector {
     prev_tick_mono: Instant,
     prev_tick_wall_ms: u64,
     control_at: Option<Instant>,
+    core_home_try_at: Option<Instant>,
+    bypass_pending: HashSet<String>,
     sampler: sysinfo::Sampler,
     traffic_at: Option<Instant>,
     traffic_flush: Option<Instant>,
@@ -485,21 +500,50 @@ struct Collector {
     firstnet_at: Option<Instant>,
 }
 
+fn is_global_v6(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (s[0] & 0xffc0) != 0xfe80
+                && (s[0] & 0xfe00) != 0xfc00
+        }
+        _ => false,
+    }
+}
+
 fn network_signature_from(ads: &[ipconfig::Adapter]) -> String {
-    // physical uplinks only: TUN and virtual adapters churn or stay up while offline
+    // physical uplinks only: TUN, virtual and overlay VPN adapters churn or stay up while offline;
+    // include PPPoE/IPv6 uplinks with usable unicast addresses even when Windows omits IPv4 gateways.
     let mut parts: Vec<String> = ads
         .iter()
         .filter(|a| {
             a.oper_status() == ipconfig::OperStatus::IfOperStatusUp
-                && !a.gateways().is_empty()
                 && !proxy::looks_like_tun(a)
                 && !proxy::is_virtual_nic(a)
+                && !proxy::is_overlay_or_vpn(a)
+                && (!a.gateways().is_empty()
+                    || proxy::usable_ipv4(a).is_some()
+                    || a.ip_addresses().iter().any(is_global_v6))
         })
         .map(|a| {
-            let mut v4: Vec<String> = a.ip_addresses().iter().filter(|i| i.is_ipv4()).map(|i| i.to_string()).collect();
-            v4.sort();
-            let gw: Vec<String> = a.gateways().iter().filter(|g| g.is_ipv4()).map(|g| g.to_string()).collect();
-            format!("{}={}>{}", a.friendly_name(), v4.join(","), gw.join(","))
+            let mut ips: Vec<String> = a
+                .ip_addresses()
+                .iter()
+                .filter(|i| i.is_ipv4() || is_global_v6(i))
+                .map(|i| i.to_string())
+                .collect();
+            ips.sort();
+            let mut gw: Vec<String> = a
+                .gateways()
+                .iter()
+                .filter(|g| g.is_ipv4() || is_global_v6(g))
+                .map(|g| g.to_string())
+                .collect();
+            gw.sort();
+            format!("{}={}>{}", a.friendly_name(), ips.join(","), gw.join(","))
         })
         .collect();
     parts.sort();
@@ -522,6 +566,7 @@ impl Collector {
             cfg: Default::default(),
             cfg_at: None,
             tun: None,
+            tun_ips: HashSet::new(),
             tun_at: None,
             net_sig: None,
             proxy_sig: None,
@@ -529,6 +574,8 @@ impl Collector {
             prev_tick_mono: Instant::now(),
             prev_tick_wall_ms: now_ms(),
             control_at: None,
+            core_home_try_at: None,
+            bypass_pending: HashSet::new(),
             sampler: Default::default(),
             traffic_at: None,
             traffic_flush: Some(Instant::now()),
@@ -557,7 +604,7 @@ impl Collector {
         at.map(|t| t.elapsed() >= every).unwrap_or(true)
     }
 
-    fn tick(&mut self, sh: &Shared) -> Snapshot {
+    fn tick(&mut self, sh: &Arc<Shared>) -> Snapshot {
         // Detect wall-clock / Instant jumps (S3/S4 hibernate or VM suspend/resume where WM_POWERBROADCAST may not fire)
         let now_wall = now_ms();
         let mono_ms = self.prev_tick_mono.elapsed().as_millis() as u64;
@@ -580,9 +627,14 @@ impl Collector {
             }
         }
 
+        if let Some(restarted) = RESTARTED_COUNTERS.lock().unwrap().take() {
+            self.prev_counters.clear();
+            self.attach_counters(Ok(restarted));
+        }
         let list = procinfo::list_processes();
         let sockets = conn::snapshot();
         let (client, core_pids, core_name) = proxy::client_name(&list);
+        let core_running = !core_pids.is_empty();
         let mut needed_pids: HashSet<u32> = sockets.iter().filter(|s| s.pid != 0).map(|s| s.pid).collect();
         needed_pids.extend(core_pids.iter().copied());
         self.procs.refresh_active(&list, &needed_pids);
@@ -612,10 +664,23 @@ impl Collector {
         };
         if Self::due(&self.tun_at, tun_every) {
             let ads = proxy::adapters();
-            self.tun = ads
-                .iter()
-                .find(|a| a.oper_status() == ipconfig::OperStatus::IfOperStatusUp && proxy::looks_like_tun(a))
-                .map(|a| format!("{} ({})", a.friendly_name(), a.description()));
+            let proxy_present = core_running || client.is_some();
+            let mut tun_ips = HashSet::new();
+            let mut tun_desc = None;
+            for a in &ads {
+                if a.oper_status() == ipconfig::OperStatus::IfOperStatusUp
+                    && (proxy::looks_like_tun(a) || (proxy_present && proxy::looks_like_generic_tun(a)))
+                {
+                    if tun_desc.is_none() {
+                        tun_desc = Some(format!("{} ({})", a.friendly_name(), a.description()));
+                    }
+                    for ip in a.ip_addresses() {
+                        tun_ips.insert(*ip);
+                    }
+                }
+            }
+            self.tun = tun_desc;
+            self.tun_ips = tun_ips;
             self.tun_at = Some(Instant::now());
             let sig = network_signature_from(&ads);
             if let Some(prev) = &self.net_sig {
@@ -633,7 +698,6 @@ impl Collector {
             .filter(|s| s.proto == Proto::Tcp && s.state == "LISTEN")
             .map(|s| s.local_port)
             .collect();
-        let core_running = !core_pids.is_empty();
         let mut local_port = None;
         if core_running || client.is_some() {
             local_port = [self.cfg.mixed_port, self.cfg.http_port]
@@ -773,9 +837,10 @@ impl Collector {
             if self.dns.len() > 20000 {
                 let active_ips: HashSet<IpAddr> = sockets.iter().filter_map(|s| s.remote.map(|(ip, _)| ip)).collect();
                 self.dns.retain(|ip, _| active_ips.contains(ip));
+                dns::invalidate_cache();
             }
             for (ip, host) in fresh {
-                self.dns.entry(ip).or_insert(host);
+                self.dns.insert(ip, host);
             }
             self.dns_at = Some(Instant::now());
         }
@@ -792,8 +857,9 @@ impl Collector {
         let mut pid_rate: HashMap<u32, (f64, f64)> = HashMap::new();
         let mut pid_bytes: HashMap<u32, (u64, u64)> = HashMap::new();
         if let Some(c) = &self.counters {
-            speed::prune_pids(&alive_pids, c);
+            // Read counters BEFORE pruning dead PIDs so exited processes' final tail bytes are counted.
             let cur = c.lock().unwrap().clone();
+            speed::prune_pids(&alive_pids, c);
             let first_round = self.prev_counters.is_empty();
             let dt = self.prev_counter_at.elapsed().as_secs_f64().max(0.2);
             for (pid, (s, r)) in &cur {
@@ -806,7 +872,7 @@ impl Collector {
                 pid_bytes.insert(*pid, (du, dd));
                 pid_rate.insert(*pid, (du as f64 / dt, dd as f64 / dt));
             }
-            self.prev_counters = cur;
+            self.prev_counters = cur.into_iter().filter(|(pid, _)| alive_pids.contains(pid)).collect();
             self.prev_counter_at = Instant::now();
         }
         let mdt = self.prev_mihomo_at.elapsed().as_secs_f64().max(0.2);
@@ -919,8 +985,17 @@ impl Collector {
                         continue;
                     }
                     let g = sh.geo.lookup(rip);
-                    // public destination, proxy active, yet the connection never went through the proxy
-                    let proxy_active = !mconns.is_empty() || (core_running && state.local_port.is_some());
+                    // public destination, proxy active, yet the connection never went through the proxy.
+                    // In TUN mode, traffic leaves on the TUN adapter (not matched by mihomo if its
+                    // controller isn't connected or non-mihomo core like sing-box is used), so never
+                    // misclassify TUN-routed sockets or controller-less TUN sessions as bypass leaks.
+                    let tun_active = state.tun.is_some();
+                    let on_tun_nic = self.tun_ips.contains(&s.local);
+                    let proxy_active = if tun_active {
+                        !mconns.is_empty() && !on_tun_nic
+                    } else {
+                        !mconns.is_empty() || (core_running && state.local_port.is_some())
+                    };
                     let bypass = proxy_active
                         && !app.is_proxy
                         && !geo::is_private(&rip)
@@ -1044,7 +1119,7 @@ impl Collector {
         self.account_traffic(sh, &out, &pid_bytes, &app_proxy_bytes);
         if Self::due(&self.firstnet_at, Duration::from_secs(2)) {
             self.firstnet_at = Some(Instant::now());
-            first_net(&out);
+            first_net(sh, &out);
         }
         let guard = self.detect_leaks(sh, &mut out, state.tun.is_some());
         let (want_cpu, want_mem) = (settings::item_on("pill.items", "cpu"), settings::item_on("pill.items", "mem"));
@@ -1071,6 +1146,7 @@ impl Collector {
             latency: sh.latency.lock().unwrap().clone(),
             hotkey_ok: sh.ws.hotkey_ok.load(Ordering::SeqCst),
             maximized: sh.ws.maximized.load(Ordering::SeqCst),
+            game: sh.ws.game.load(Ordering::SeqCst),
             animations: self.animations,
         }
     }
@@ -1123,6 +1199,7 @@ impl Collector {
         let settings = sh.guard.lock().unwrap().clone();
         let blocked: HashSet<String> = settings.blocked.iter().map(|b| b.path.to_lowercase()).collect();
         let mut seen: Vec<Alert> = Vec::new();
+        let mut next_bypass_pending: HashSet<String> = HashSet::new();
         for app in apps.iter_mut() {
             if app.is_proxy {
                 continue;
@@ -1141,10 +1218,19 @@ impl Collector {
                     continue;
                 };
                 let Some(hit) = matcher.hit(c.host.as_deref(), ip) else { continue };
-                c.leak = Some(hit.clone());
                 let target = c.host.clone().or_else(|| c.remote.clone()).unwrap_or_default();
+                let key = format!("{kind}|{}|{target}", app.exe.to_lowercase());
+                if kind == "bypass" {
+                    next_bypass_pending.insert(key.clone());
+                    // Require 2 consecutive ticks before alerting on a bypass leak so short-lived
+                    // socket vs mihomo `/connections` snapshot races never trigger false storms.
+                    if !self.bypass_pending.contains(&key) {
+                        continue;
+                    }
+                }
+                c.leak = Some(hit.clone());
                 seen.push(Alert {
-                    key: format!("{kind}|{}|{target}", app.exe.to_lowercase()),
+                    key,
                     kind,
                     app: app.name.clone(),
                     exe: app.exe.clone(),
@@ -1162,57 +1248,73 @@ impl Collector {
                 });
             }
         }
+        self.bypass_pending = next_bypass_pending;
         drop(matcher);
 
         let game = sh.ws.game.load(Ordering::SeqCst);
-        let mut book = sh.alerts.lock().unwrap();
-        for a in book.alerts.values_mut() {
-            a.active = false;
-        }
-        let mut fresh: Vec<Alert> = Vec::new();
-        for s in seen {
-            match book.alerts.get_mut(&s.key) {
-                Some(a) => {
-                    // acknowledged, gone for 10+ minutes and back again: alert again
-                    if a.acked && now.saturating_sub(a.last) > 10 * 60_000 {
-                        a.acked = false;
+        let mut toasts: Vec<(String, String, String)> = Vec::new();
+        let (alerts, unacked) = {
+            let mut book = sh.alerts.lock().unwrap();
+            for a in book.alerts.values_mut() {
+                a.active = false;
+            }
+            let mut fresh: Vec<Alert> = Vec::new();
+            for s in seen {
+                match book.alerts.get_mut(&s.key) {
+                    Some(a) => {
+                        // acknowledged, gone for 10+ minutes and back again: alert again
+                        if a.acked && now.saturating_sub(a.last) > 10 * 60_000 {
+                            a.acked = false;
+                        }
+                        a.last = now;
+                        a.active = true;
+                        a.blocked = s.blocked;
+                        a.ip = s.ip;
+                        a.rule = s.rule;
                     }
-                    a.last = now;
-                    a.active = true;
-                    a.blocked = s.blocked;
-                    a.ip = s.ip;
-                    a.rule = s.rule;
-                }
-                None => {
-                    log(format!("leak ({}) {} -> {:?} {:?} hit {}", s.kind, s.exe, s.host, s.ip, s.hit));
-                    fresh.push(s.clone());
-                    book.alerts.insert(s.key.clone(), s);
+                    None => {
+                        log(format!("leak ({}) {} -> {:?} {:?} hit {}", s.kind, s.exe, s.host, s.ip, s.hit));
+                        fresh.push(s.clone());
+                        book.alerts.insert(s.key.clone(), s);
+                    }
                 }
             }
-        }
-        if book.alerts.len() > 120 {
-            let mut v: Vec<(String, u64)> = book.alerts.values().filter(|a| !a.active).map(|a| (a.key.clone(), a.last)).collect();
-            v.sort_by_key(|x| x.1);
-            for (k, _) in v.into_iter().take(book.alerts.len() - 120) {
-                book.alerts.remove(&k);
-            }
-        }
-        if settings.notify && !game {
-            for f in &fresh {
-                let recent = book.notified.get(&f.key).map(|t| now.saturating_sub(*t) < 10 * 60_000).unwrap_or(false);
-                if recent {
-                    continue;
+            if book.alerts.len() > 120 {
+                let mut v: Vec<(String, u64)> = book.alerts.values().filter(|a| !a.active).map(|a| (a.key.clone(), a.last)).collect();
+                v.sort_by_key(|x| x.1);
+                for (k, _) in v.into_iter().take(book.alerts.len() - 120) {
+                    book.alerts.remove(&k);
                 }
-                book.notified.insert(f.key.clone(), now);
-                let what = f.host.clone().or_else(|| f.ip.clone()).unwrap_or_default();
-                let why = if f.kind == "bypass" { crate::i18n::t("没经过代理软件，直接连了出去") } else { crate::i18n::t("被分流规则判成了直连") };
-                guard::toast(&crate::tr!("代理泄漏：{0}", f.app), &crate::tr!("{0} 本该走代理，{1}", what, why), &crate::tr!("命中规则库：{0}", f.hit));
             }
+            book.notified.retain(|_, t| now.saturating_sub(*t) < 10 * 60_000);
+            if settings.notify && !game {
+                for f in &fresh {
+                    if book.notified.contains_key(&f.key) {
+                        continue;
+                    }
+                    book.notified.insert(f.key.clone(), now);
+                    let what = f.host.clone().or_else(|| f.ip.clone()).unwrap_or_default();
+                    let why = if f.kind == "bypass" {
+                        crate::i18n::t("没经过代理软件，直接连了出去")
+                    } else {
+                        crate::i18n::t("被分流规则判成了直连")
+                    };
+                    toasts.push((
+                        crate::tr!("代理泄漏：{0}", f.app),
+                        crate::tr!("{0} 本该走代理，{1}", what, why),
+                        crate::tr!("命中规则库：{0}", f.hit),
+                    ));
+                }
+            }
+            let mut alerts: Vec<Alert> = book.alerts.values().cloned().collect();
+            alerts.sort_by(|a, b| b.active.cmp(&a.active).then(b.last.cmp(&a.last)));
+            alerts.truncate(40);
+            let unacked = book.alerts.values().filter(|a| a.active && !a.acked).count();
+            (alerts, unacked)
+        };
+        for (title, body, footer) in toasts {
+            guard::toast(&title, &body, &footer);
         }
-        let mut alerts: Vec<Alert> = book.alerts.values().cloned().collect();
-        alerts.sort_by(|a, b| b.active.cmp(&a.active).then(b.last.cmp(&a.last)));
-        alerts.truncate(40);
-        let unacked = book.alerts.values().filter(|a| a.active && !a.acked).count();
         let matcher = sh.matcher.read().unwrap();
         GuardView { settings, sources: matcher.sources.clone(), total: matcher.len(), alerts, unacked, tun }
     }
@@ -1256,10 +1358,18 @@ impl Collector {
             }
         };
         let became_active = status == "active" && sh.control.lock().unwrap().status != "active";
-        if status == "active" && sh.core_home.lock().unwrap().is_none() {
-            let home = core_pids.first().and_then(|p| control::core_home(*p));
-            log(format!("core home: {home:?}"));
-            *sh.core_home.lock().unwrap() = home;
+        if status != "active" {
+            *sh.core_home.lock().unwrap() = None;
+        } else if sh.core_home.lock().unwrap().is_none() {
+            let allow_cli = Self::due(&self.core_home_try_at, Duration::from_secs(30));
+            if allow_cli {
+                self.core_home_try_at = Some(Instant::now());
+            }
+            let home = resolve_core_home(list, core_pids, self.cfg.file.as_deref(), cp.as_ref(), allow_cli);
+            if home.is_some() {
+                log(format!("core home: {home:?}"));
+                *sh.core_home.lock().unwrap() = home;
+            }
         }
         let node = if status == "active" {
             link.as_ref().and_then(|(c, s)| {
@@ -1368,9 +1478,11 @@ enum Check {
 async fn check_one(sh: Arc<Shared>, kind: Check) -> ExitResult {
     let mut r = ExitResult { at: now_ms(), ..Default::default() };
     let mut keep_client = None;
+    let mut bound_physical = false;
     let res = match kind {
         Check::Direct => {
             let nic = proxy::physical_ipv4();
+            bound_physical = nic.is_some();
             r.via = nic.as_ref().map(|(n, ip)| format!("{n} {ip}"));
             exitip::probe_direct(nic.map(|(_, ip)| ip)).await
         }
@@ -1391,10 +1503,14 @@ async fn check_one(sh: Arc<Shared>, kind: Check) -> ExitResult {
             r.asn = g.asn;
             r.org = g.org.or(p.org);
             r.service = Some(p.host.clone());
-            if let Some(c) = find_chain(sh.clone(), p.host).await {
-                r.node = c.chains.first().cloned();
-                r.group = if c.chains.len() > 1 { c.chains.last().cloned() } else { None };
-                r.rule = rule_text(&c);
+            // When bound directly to the physical NIC, the probe bypassed Mihomo completely;
+            // never query Mihomo /connections by host (can collide with Proxy fallback hosts).
+            if !bound_physical {
+                if let Some(c) = find_chain(sh.clone(), p.host).await {
+                    r.node = c.chains.first().cloned();
+                    r.group = if c.chains.len() > 1 { c.chains.last().cloned() } else { None };
+                    r.rule = rule_text(&c);
+                }
             }
         }
         Err(e) => r.error = Some(e),
@@ -1717,6 +1833,7 @@ fn set_hit_rects(
     *state.ws.pill.lock().unwrap() = Rect { x: pill[0], y: pill[1], w: pill[2], h: pill[3] };
     *state.ws.panel.lock().unwrap() = Rect { x: panel[0], y: panel[1], w: panel[2], h: panel[3] };
     if let Some(active) = glass_active {
+        state.ws.glass_state_reported.store(true, Ordering::SeqCst);
         let was_inactive = state.ws.glass_inactive.swap(!active, Ordering::SeqCst);
         if was_inactive && active {
             glass::request_frame();
@@ -1742,13 +1859,47 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+/// Resolves Mihomo's home (`work/`) directory: first inspects verified Mihomo core PIDs' command
+/// line (when `allow_cli` is true), then falls back to `cfg_file`'s parent or Clash Party's `work/`.
+fn resolve_core_home(
+    list: &[(u32, String)],
+    core_pids: &[u32],
+    cfg_file: Option<&str>,
+    cp: Option<&control::ClashParty>,
+    allow_cli: bool,
+) -> Option<std::path::PathBuf> {
+    if allow_cli {
+        let mihomo_pid = core_pids.iter().copied().find(|pid| {
+            list.iter()
+                .find(|(p, _)| p == pid)
+                .map(|(_, exe)| proxy::is_mihomo_core(exe))
+                .unwrap_or(false)
+        });
+        if let Some(home) = mihomo_pid.and_then(control::core_home) {
+            return Some(home);
+        }
+    }
+    if let Some(dir) = cfg_file
+        .and_then(|f| std::path::Path::new(f).parent())
+        .filter(|d| d.is_dir())
+    {
+        return Some(dir.to_path_buf());
+    }
+    cp.map(|c| c.data_dir.join("work")).filter(|d| d.is_dir())
+}
+
 #[tauri::command]
 async fn control_enable(state: tauri::State<'_, Arc<Shared>>) -> Result<(), String> {
+    if CONTROL_TOGGLE_BUSY.swap(true, Ordering::SeqCst) {
+        return Err(crate::i18n::t("正在切换出口控制，请稍候").into());
+    }
+    let _busy = FlagReset(&CONTROL_TOGGLE_BUSY);
     let sh = state.inner().clone();
     set_control(&sh, "working", Some(crate::i18n::t("正在写入覆写并重启 Clash Party…").into()));
     let r = blocking({
         let sh = sh.clone();
         move || {
+            let _op = control_rules_lock().lock().unwrap();
             let list = procinfo::list_processes();
             let cores = proxy::client_name(&list).1;
             let cfg = mihomo::read_config();
@@ -1759,8 +1910,11 @@ async fn control_enable(state: tauri::State<'_, Arc<Shared>>) -> Result<(), Stri
                     l.ctl = Some(ctl.clone());
                     l.secret = secret.clone();
                 }
-                let cores = proxy::client_name(&procinfo::list_processes()).1;
-                let home = cores.first().and_then(|p| control::core_home(*p));
+                let list2 = procinfo::list_processes();
+                let cores2 = proxy::client_name(&list2).1;
+                let cfg2 = mihomo::read_config();
+                let cp2 = control::find_clash_party(&list2);
+                let home = resolve_core_home(&list2, &cores2, cfg2.file.as_deref(), cp2.as_ref(), true);
                 *sh.core_home.lock().unwrap() = home;
                 // the MicaBar group starts on the node the proxy exit uses; the exit check
                 // right after the restart tells us which one
@@ -1786,16 +1940,24 @@ async fn control_enable(state: tauri::State<'_, Arc<Shared>>) -> Result<(), Stri
 
 #[tauri::command]
 async fn control_disable(state: tauri::State<'_, Arc<Shared>>) -> Result<(), String> {
+    if CONTROL_TOGGLE_BUSY.swap(true, Ordering::SeqCst) {
+        return Err(crate::i18n::t("正在切换出口控制，请稍候").into());
+    }
+    let _busy = FlagReset(&CONTROL_TOGGLE_BUSY);
     let sh = state.inner().clone();
     set_control(&sh, "working", Some(crate::i18n::t("正在移除覆写并重启 Clash Party…").into()));
     let r = blocking(move || {
+        let _op = control_rules_lock().lock().unwrap();
         let list = procinfo::list_processes();
         let cores = proxy::client_name(&list).1;
         control::set_installed(false, &list, &cores, &mihomo::read_config()).map(|_| ())
     })
     .await;
     match &r {
-        Ok(()) => set_control(&sh, "available", None),
+        Ok(()) => {
+            *sh.core_home.lock().unwrap() = None;
+            set_control(&sh, "available", None);
+        }
         Err(e) => set_control(&sh, "error", Some(e.clone())),
     }
     sh.exit_trigger.store(true, Ordering::SeqCst);
@@ -1813,12 +1975,20 @@ async fn control_set(
 ) -> Result<usize, String> {
     let sh = state.inner().clone();
     blocking(move || {
+        let _op = control_rules_lock().lock().unwrap();
         let (ctl, secret) = ctl_link(&sh)?;
         let home = sh.core_home.lock().unwrap().clone().ok_or(crate::i18n::t("还不知道内核目录，稍等几秒再试"))?;
-        let mut next = sh.rules.lock().unwrap().clone();
+        let prev = sh.rules.lock().unwrap().clone();
+        let mut next = prev.clone();
         let rule = control::upsert(&mut next, &kind, process, value, &target);
+        if target != "default" && rule.line().is_none() {
+            return Err(crate::i18n::t("规则内容无效").into());
+        }
         control::persist(&home, &next)?;
-        control::reload_providers(&ctl, secret.as_deref())?;
+        if let Err(e) = control::reload_providers(&ctl, secret.as_deref()) {
+            let _ = control::persist(&home, &prev);
+            return Err(e);
+        }
         *sh.rules.lock().unwrap() = next.clone();
         let n = control::close_matching(&ctl, secret.as_deref(), &rule);
         log(format!("control: {} {:?} {:?} -> {} (reset {n} connections)", rule.kind, rule.process, rule.value, target));
@@ -1832,13 +2002,18 @@ async fn control_set(
 async fn control_remove(state: tauri::State<'_, Arc<Shared>>, id: String) -> Result<(), String> {
     let sh = state.inner().clone();
     blocking(move || {
+        let _op = control_rules_lock().lock().unwrap();
         let (ctl, secret) = ctl_link(&sh)?;
         let home = sh.core_home.lock().unwrap().clone().ok_or(crate::i18n::t("还不知道内核目录"))?;
-        let mut next = sh.rules.lock().unwrap().clone();
+        let prev = sh.rules.lock().unwrap().clone();
+        let mut next = prev.clone();
         let removed = next.iter().find(|r| r.id == id).cloned();
         next.retain(|r| r.id != id);
         control::persist(&home, &next)?;
-        control::reload_providers(&ctl, secret.as_deref())?;
+        if let Err(e) = control::reload_providers(&ctl, secret.as_deref()) {
+            let _ = control::persist(&home, &prev);
+            return Err(e);
+        }
         *sh.rules.lock().unwrap() = next.clone();
         if let Some(r) = removed {
             control::close_matching(&ctl, secret.as_deref(), &r);
@@ -1926,7 +2101,12 @@ fn probe_latency(sh: &Shared) {
     let url = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
     let now = now_ms();
     for (i, node) in nodes.into_iter().enumerate() {
-        let r = mihomo::get(&ctl, &format!("/proxies/{}/delay?url={url}&timeout=3000", pct(&node)), secret.as_deref());
+        let r = mihomo::get_with_timeout(
+            &ctl,
+            &format!("/proxies/{}/delay?url={url}&timeout=3000", pct(&node)),
+            secret.as_deref(),
+            Duration::from_secs(8),
+        );
         let (ms, error) = match r {
             Ok(b) => {
                 let d = serde_json::from_slice::<serde_json::Value>(&b).ok().and_then(|v| v.get("delay").and_then(|d| d.as_u64()));
@@ -2053,6 +2233,10 @@ async fn update_install(app: AppHandle, state: tauri::State<'_, Arc<Shared>>) ->
     if !system::is_installed() {
         return Err(crate::i18n::t("这是便携版，不能自动更新；请到 GitHub 下载新版本").into());
     }
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return Err(crate::i18n::t("正在更新中，请稍候").into());
+    }
+    let _guard = FlagReset(&UPDATING);
     let u = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?.ok_or(crate::i18n::t("已经是最新版本"))?;
     log(format!("update: installing {}", u.version));
     // progress for the update card: {phase: download|install, got, total}
@@ -2086,10 +2270,21 @@ async fn update_install(app: AppHandle, state: tauri::State<'_, Arc<Shared>>) ->
     tokio::time::sleep(Duration::from_millis(600)).await;
     state.traffic.lock().unwrap().flush();
     speed::stop();
-    u.install(bytes).map_err(|e| {
+    if let Err(e) = u.install(bytes) {
         log(format!("update: install failed: {e}"));
-        crate::tr!("安装失败：{0}", e)
-    })?;
+        if state.admin {
+            std::thread::spawn(|| {
+                match speed::start() {
+                    Ok(c) => {
+                        *RESTARTED_COUNTERS.lock().unwrap() = Some(c);
+                        log("update: restarted ETW session after failed install");
+                    }
+                    Err(err) => log(format!("update: failed to restart ETW after failed install: {err}")),
+                }
+            });
+        }
+        return Err(crate::tr!("安装失败：{0}", e));
+    }
     app.restart();
 }
 
@@ -2190,7 +2385,7 @@ fn is_dark_theme() -> bool {
         "custom" => {
             let hex = settings::str_at("appearance.custom.bg", "#14141c");
             let h = hex.trim_start_matches('#');
-            if h.len() >= 6 {
+            if h.is_ascii() && h.len() >= 6 {
                 let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(20) as u32;
                 let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(20) as u32;
                 let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(28) as u32;
@@ -2214,7 +2409,7 @@ fn manager_bg_color(dark: bool) -> tauri::window::Color {
     if settings::str_at("appearance.theme", "auto") == "custom" {
         let hex = settings::str_at("appearance.custom.bg", "#16161c");
         let h = hex.trim_start_matches('#');
-        if h.len() >= 6 {
+        if h.is_ascii() && h.len() >= 6 {
             let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(22);
             let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(22);
             let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(28);
@@ -2246,13 +2441,16 @@ fn apply_settings_backend(app: &AppHandle, ws: &WinState) {
         window_ctl::place_window(&w);
     }
     sync_manager_titlebar(app);
-    // language changed: new tray menu (the windows reload themselves after ui_lang)
+    // language changed: new tray menu + rebuild matcher sources in new locale
     if i18n::set_lang(&i18n::wanted()) {
         if let (Some(tray), Ok(menu)) = (app.tray_by_id("main"), tray_menu(app)) {
             let _ = tray.set_menu(Some(menu));
         }
+        let sh = app.state::<Arc<Shared>>();
+        let gs = sh.guard.lock().unwrap().clone();
+        *sh.matcher.write().unwrap() = guard::Matcher::build(&gs);
         // exit IP names (region, carrier) come in the new language with a fresh check
-        app.state::<Arc<Shared>>().exit_trigger.store(true, Ordering::SeqCst);
+        sh.exit_trigger.store(true, Ordering::SeqCst);
     }
 }
 
@@ -2312,6 +2510,8 @@ async fn settings_reset(app: AppHandle) -> serde_json::Value {
         let s = settings::reset();
         clipboard::apply_settings();
         apply_settings_backend(&app, &sh.ws);
+        std::thread::spawn(notify::sync_hook_endpoints);
+        sh.exit_trigger.store(true, Ordering::SeqCst);
         let _ = app.emit("settings", &s);
         s
     })
@@ -2380,19 +2580,28 @@ fn hotkey_check(state: tauri::State<'_, Arc<Shared>>, candidate: Option<String>)
 /// Saves the settings, rebuilds the matcher and, when exit control is active, refreshes the
 /// guard rule-providers inside mihomo.
 fn apply_guard(sh: &Shared) -> Result<(), String> {
+    let _g = GUARD_APPLY_LOCK.lock().unwrap();
     let s = sh.guard.lock().unwrap().clone();
     guard::save_settings(&s);
     let m = guard::Matcher::build(&s);
     let active = sh.control.lock().unwrap().status == "active";
     let home = sh.core_home.lock().unwrap().clone();
-    if let (true, Some(home)) = (active, home) {
-        m.write_providers(&home, s.force_proxy)?;
+    let count = m.len();
+    let write_res = if let (true, Some(home)) = (active, home) {
+        m.write_providers(&home, s.force_proxy)
+    } else {
+        Ok(())
+    };
+    // Always apply the rebuilt local matcher even if Mihomo provider write/reload fails so UI and
+    // leak detection stay consistent with saved settings.
+    *sh.matcher.write().unwrap() = m;
+    log(format!("guard: {count} entries, force_proxy={}", s.force_proxy));
+    write_res?;
+    if active && sh.core_home.lock().unwrap().is_some() {
         if let Ok((ctl, secret)) = ctl_link(sh) {
             control::reload_guard(&ctl, secret.as_deref())?;
         }
     }
-    log(format!("guard: {} entries, force_proxy={}", m.len(), s.force_proxy));
-    *sh.matcher.write().unwrap() = m;
     Ok(())
 }
 
@@ -2426,6 +2635,9 @@ async fn guard_add(state: tauri::State<'_, Arc<Shared>>, text: String) -> Result
         let t = text.trim();
         let entry = if let Some(v) = t.strip_prefix('!').or_else(|| t.strip_prefix("排除:")).or_else(|| t.strip_prefix("排除：")) {
             let mut e = guard::parse_list(v).into_iter().next().ok_or(crate::i18n::t("不是有效的域名"))?;
+            if e.kind != "suffix" {
+                return Err(crate::i18n::t("不是有效的域名").into());
+            }
             e.kind = "exclude".into();
             e
         } else if let Some(v) = t.strip_prefix("keyword:").or_else(|| t.strip_prefix("关键词:")).or_else(|| t.strip_prefix("关键词：")) {
@@ -2608,6 +2820,11 @@ async fn agents_focus(id: String) -> Result<(), String> {
     blocking(move || agents::focus(&id)).await
 }
 
+#[tauri::command]
+fn agents_dismiss(id: String) {
+    agents::stopped(&id);
+}
+
 // ---------- network diagnosis ----------
 
 fn diag_info(sh: &Shared) -> netdiag::Info {
@@ -2639,37 +2856,127 @@ async fn netdiag_run() -> Result<netdiag::Report, String> {
     blocking(|| Ok(netdiag::run_manual())).await
 }
 
-/// Picks the fastest working node of the main exit's group (a selector); an automatic group is
-/// only re-tested (it moves to a working node on its own).
+/// Picks the fastest working node of the main exit's group (unwrapping nested `Selector` groups
+/// like ACL4SSR `漏网之鱼 -> 节点选择` so PUT always selects an entry in that group's `all` list);
+/// an automatic group is only re-tested (it moves to a working node on its own).
 fn switch_node(sh: &Shared) -> Result<String, String> {
     let (ctl, secret) = ctl_link(sh)?;
-    let group = {
+    let root_group = {
         let ex = sh.exit.lock().unwrap();
         ex.groups.iter().find(|g| g.is_default).and_then(|g| g.r.group.clone()).or_else(|| ex.proxy.as_ref().and_then(|e| e.group.clone()))
     }
     .ok_or(crate::i18n::t("还不知道当前用的是哪个代理分组"))?;
-    let b = mihomo::get(&ctl, &format!("/proxies/{}", pct(&group)), secret.as_deref())?;
+    let all_b = mihomo::get_with_timeout(&ctl, "/proxies", secret.as_deref(), Duration::from_secs(8))?;
+    let all_v: serde_json::Value = serde_json::from_slice(&all_b).map_err(|e| e.to_string())?;
+    let proxies = all_v.get("proxies").and_then(|p| p.as_object());
+
+    let is_builtin_non_proxy = |n: &str| {
+        n.eq_ignore_ascii_case("DIRECT")
+            || n.to_ascii_uppercase().starts_with("REJECT")
+            || n.eq_ignore_ascii_case("PASS")
+    };
+    let resolve_leaf = |start: &str| -> String {
+        let mut cur = start.to_string();
+        if let Some(map) = proxies {
+            for _ in 0..8 {
+                match map.get(&cur).and_then(|p| p.get("now")).and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    Some(next) => cur = next.to_string(),
+                    None => break,
+                }
+            }
+        }
+        cur
+    };
+
+    // Unwrap nested Selector groups (up to depth 6) so we switch on the inner Selector that owns
+    // real proxy nodes rather than PUTting a leaf node name into an outer wrapper Selector.
+    let mut group = root_group.clone();
+    let mut visited: HashSet<String> = HashSet::from([group.clone()]);
+    if let Some(map) = proxies {
+        for _ in 0..6 {
+            let Some(p) = map.get(&group) else { break };
+            let kind = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if !kind.eq_ignore_ascii_case("Selector") {
+                break;
+            }
+            let Some(cur_now) = p.get("now").and_then(|t| t.as_str()).filter(|s| !s.is_empty()) else {
+                break;
+            };
+            let Some(child) = map.get(cur_now) else { break };
+            let child_kind = child.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if child_kind.eq_ignore_ascii_case("Selector") && visited.insert(cur_now.to_string()) {
+                group = cur_now.to_string();
+                continue;
+            }
+            // If `cur_now` is an auto group (URLTest/Fallback/LoadBalance) and this Selector has
+            // no other selectable non-direct/reject candidates, re-test the auto group directly.
+            let is_auto = matches!(child_kind, "URLTest" | "Fallback" | "LoadBalance");
+            if is_auto && visited.insert(cur_now.to_string()) {
+                let has_other_candidate = p
+                    .get("all")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter().filter_map(|x| x.as_str()).any(|n| {
+                            n != cur_now && !is_builtin_non_proxy(n) && !is_builtin_non_proxy(&resolve_leaf(n))
+                        })
+                    })
+                    .unwrap_or(false);
+                if !has_other_candidate {
+                    group = cur_now.to_string();
+                }
+            }
+            break;
+        }
+    }
+
+    let b = mihomo::get_with_timeout(&ctl, &format!("/proxies/{}", pct(&group)), secret.as_deref(), Duration::from_secs(8))?;
     let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
     let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
     let now = v.get("now").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let allowed: Vec<String> = v
+        .get("all")
+        .and_then(|a| a.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
     let url = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
-    let d = mihomo::get(&ctl, &format!("/group/{}/delay?url={url}&timeout=3000", pct(&group)), secret.as_deref())?;
+    let d = mihomo::get_with_timeout(
+        &ctl,
+        &format!("/group/{}/delay?url={url}&timeout=3000", pct(&group)),
+        secret.as_deref(),
+        Duration::from_secs(8),
+    )?;
     let delays: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&d).unwrap_or_default();
     if !kind.eq_ignore_ascii_case("Selector") {
         sh.exit_trigger.store(true, Ordering::SeqCst);
         return Ok(crate::tr!("{0} 是自动选择的分组，已重新测速，它会自己换到能用的节点", group));
     }
-    let best = delays
+    let best = allowed
         .iter()
-        .filter_map(|(n, ms)| ms.as_u64().filter(|m| *m > 0).map(|m| (n.clone(), m)))
-        .filter(|(n, _)| *n != now && n != "DIRECT" && !n.starts_with("REJECT"))
+        .filter(|n| **n != now && !is_builtin_non_proxy(n) && !is_builtin_non_proxy(&resolve_leaf(n)))
+        .filter_map(|n| {
+            let ms = delays
+                .get(n)
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    let leaf = resolve_leaf(n);
+                    delays.get(&leaf).and_then(|v| v.as_u64())
+                })?;
+            (ms > 0).then(|| (n.clone(), ms))
+        })
         .min_by_key(|(_, m)| *m)
         .ok_or(crate::i18n::t("这个分组里没有能用的节点了，试试在代理软件里更新订阅"))?;
     let body = serde_json::json!({ "name": best.0 }).to_string();
-    mihomo::request(&ctl, "PUT", &format!("/proxies/{}", pct(&group)), Some(&body), secret.as_deref())?;
+    mihomo::request_with_timeout(
+        &ctl,
+        "PUT",
+        &format!("/proxies/{}", pct(&group)),
+        Some(&body),
+        secret.as_deref(),
+        Duration::from_secs(8),
+    )?;
     // existing connections move over
     if let Ok(conns) = mihomo::connections(&ctl, secret.as_deref()) {
-        for c in conns.iter().filter(|c| c.chains.iter().any(|x| *x == group)) {
+        for c in conns.iter().filter(|c| c.chains.iter().any(|x| *x == group || *x == root_group)) {
             let _ = mihomo::request(&ctl, "DELETE", &format!("/connections/{}", c.id), None, secret.as_deref());
         }
     }
@@ -2734,8 +3041,9 @@ fn pids_of(sh: &Shared, path: &str) -> HashSet<u32> {
     pids
 }
 
-/// Programs with a connection to a public address this round; new ones get a note.
-fn first_net(apps: &[AppRow]) {
+/// Programs with a connection to a public address this round; new ones get a note, and blocked
+/// programs whose versioned exe path moved are re-blocked asynchronously off the collector thread.
+fn first_net(sh: &Arc<Shared>, apps: &[AppRow]) {
     let seen: Vec<(String, String, String)> = apps
         .iter()
         .filter(|a| !a.is_proxy)
@@ -2753,7 +3061,8 @@ fn first_net(apps: &[AppRow]) {
             Some((a.name.clone(), path, dest))
         })
         .collect();
-    for k in firstnet::observe(&seen) {
+    let (fresh, reblock) = firstnet::observe(&seen);
+    for k in fresh {
         notify::push(notify::Note {
             key: "micabar-firstnet".into(),
             app: crate::i18n::t("新程序联网").into(),
@@ -2771,6 +3080,78 @@ fn first_net(apps: &[AppRow]) {
             ..Default::default()
         });
     }
+    if !reblock.is_empty() {
+        if !sh.admin {
+            for req in &reblock {
+                firstnet::defer_reblock(req, 60_000);
+            }
+            return;
+        }
+        let sh2 = sh.clone();
+        std::thread::spawn(move || {
+            for req in reblock {
+                let new_path_for_reset = req.new_path.clone();
+                let sh_u = sh2.clone();
+                let sh_r = sh2.clone();
+                let applied = firstnet::apply_reblock(
+                    req,
+                    move |old_core_rule, new_path| {
+                        let _op = control_rules_lock().lock().unwrap();
+                        if sh_u.control.lock().unwrap().status != "active" {
+                            return None;
+                        }
+                        let (ctl, secret) = ctl_link(&sh_u).ok()?;
+                        let home = sh_u.core_home.lock().unwrap().clone()?;
+                        let mut next = sh_u.rules.lock().unwrap().clone();
+                        next.retain(|r| r.id != old_core_rule);
+                        let r = control::upsert(&mut next, "process", Some(new_path.to_string()), None, "reject");
+                        if let Err(e) = control::persist(&home, &next) {
+                            log(format!("firstnet: re-block core persist failed: {e}"));
+                            return None;
+                        }
+                        if let Err(e) = control::reload_providers(&ctl, secret.as_deref()) {
+                            log(format!("firstnet: re-block core reload failed: {e}"));
+                            return None;
+                        }
+                        *sh_u.rules.lock().unwrap() = next.clone();
+                        sh_u.control.lock().unwrap().rules = next;
+                        control::close_matching(&ctl, secret.as_deref(), &r);
+                        Some(r.id)
+                    },
+                    move |new_core_rule| {
+                        let _op = control_rules_lock().lock().unwrap();
+                        let mut next = sh_r.rules.lock().unwrap().clone();
+                        let removed = next.iter().find(|r| r.id == new_core_rule).cloned();
+                        next.retain(|r| r.id != new_core_rule);
+                        if let Some(home) = sh_r.core_home.lock().unwrap().clone() {
+                            let _ = control::persist(&home, &next);
+                        } else {
+                            let _ = control::save_rules(&next);
+                        }
+                        *sh_r.rules.lock().unwrap() = next.clone();
+                        sh_r.control.lock().unwrap().rules = next;
+                        if let Ok((ctl, secret)) = ctl_link(&sh_r) {
+                            let _ = control::reload_providers(&ctl, secret.as_deref());
+                            if let Some(r) = removed {
+                                control::close_matching(&ctl, secret.as_deref(), &r);
+                            }
+                        }
+                    },
+                );
+                if applied {
+                    let pids = pids_of(&sh2, &new_path_for_reset);
+                    if !pids.is_empty() {
+                        let _ = guard::reset_connections(&pids);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn control_rules_lock() -> &'static Mutex<()> {
+    static L: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
 }
 
 #[derive(Serialize)]
@@ -2810,12 +3191,17 @@ async fn firstnet_action(state: tauri::State<'_, Arc<Shared>>, path: String, act
                 // rule there (exit control on) stops that part too (using full PROCESS-PATH)
                 let core_rule = if sh.control.lock().unwrap().status == "active" {
                     (|| -> Result<String, String> {
+                        let _op = control_rules_lock().lock().unwrap();
                         let (ctl, secret) = ctl_link(&sh)?;
                         let home = sh.core_home.lock().unwrap().clone().ok_or(crate::i18n::t("还不知道内核目录"))?;
-                        let mut next = sh.rules.lock().unwrap().clone();
+                        let prev = sh.rules.lock().unwrap().clone();
+                        let mut next = prev.clone();
                         let r = control::upsert(&mut next, "process", Some(path.clone()), None, "reject");
                         control::persist(&home, &next)?;
-                        control::reload_providers(&ctl, secret.as_deref())?;
+                        if let Err(e) = control::reload_providers(&ctl, secret.as_deref()) {
+                            let _ = control::persist(&home, &prev);
+                            return Err(e);
+                        }
                         *sh.rules.lock().unwrap() = next.clone();
                         control::close_matching(&ctl, secret.as_deref(), &r);
                         sh.control.lock().unwrap().rules = next;
@@ -2852,6 +3238,7 @@ async fn firstnet_action(state: tauri::State<'_, Arc<Shared>>, path: String, act
                     firstnet::firewall_unblock(&k.rule, &k.path)?;
                 }
                 if !k.core_rule.is_empty() {
+                    let _op = control_rules_lock().lock().unwrap();
                     let removed = {
                         let mut rules = sh.rules.lock().unwrap();
                         let r = rules.iter().find(|r| r.id == k.core_rule).cloned();
@@ -2903,15 +3290,21 @@ fn ai_every_ms() -> u64 {
 async fn ai_round(app: &AppHandle, sh: &Arc<Shared>, manual: bool) {
     let proxy = ai_proxy(sh);
     {
-        // say once which port the quota queries go through
+        // say once which port the quota queries go through; when proxy transitions None -> Some,
+        // clear any boot-time NO_PROXY 60s retry lockouts so tools query immediately.
         static LAST: Mutex<Option<Option<u16>>> = Mutex::new(None);
         let mut l = LAST.lock().unwrap();
+        let became_available = matches!(*l, Some(None)) && proxy.is_some();
         if *l != Some(proxy) {
             *l = Some(proxy);
             log(match proxy {
                 Some(p) => format!("ai: queries go through the proxy at 127.0.0.1:{p}"),
                 None => "ai: no proxy port found; online quota queries paused (never direct)".to_string(),
             });
+        }
+        drop(l);
+        if became_available {
+            ai::clear_no_proxy_retry();
         }
     }
     let prev = sh.ai.lock().unwrap().clone();
@@ -2953,10 +3346,15 @@ async fn ai_round(app: &AppHandle, sh: &Arc<Shared>, manual: bool) {
             }
         }
     }
-    let changed = asked || out.len() != prev.len();
+    let changed = asked
+        || out.len() != prev.len()
+        || out
+            .iter()
+            .zip(prev.iter())
+            .any(|(a, b)| a.tool != b.tool || a.at != b.at || a.status != b.status || a.message != b.message);
     *sh.ai.lock().unwrap() = out.clone();
     if asked {
-        ai::save_cache();
+        let _ = tauri::async_runtime::spawn_blocking(ai::save_cache).await;
     }
     if changed {
         let _ = app.emit("ai", out);
@@ -2993,6 +3391,28 @@ fn ai_get(state: tauri::State<'_, Arc<Shared>>) -> Vec<ai::Quota> {
 
 static AUDIO_WANT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+fn apply_audio_viz(app: &AppHandle, wanted: bool) {
+    // Pause WASAPI loopback during fullscreen games even when the Manager window stays open on
+    // the Music tab (WebView2 has native occlusion disabled so document.hidden stays false).
+    let in_game = GLOBAL_SHARED
+        .get()
+        .map(|sh| sh.ws.game.load(Ordering::SeqCst))
+        .unwrap_or(false);
+    let app2 = app.clone();
+    audio::set_wanted(wanted && !in_game, move |b| {
+        let _ = app2.emit("viz", b);
+    });
+}
+
+pub(crate) fn sync_audio_viz(app: &AppHandle) {
+    let any = {
+        let mut w = AUDIO_WANT.lock().unwrap();
+        w.retain(|l| app.get_webview_window(l).is_some());
+        !w.is_empty()
+    };
+    apply_audio_viz(app, any);
+}
+
 fn set_audio_viz_for(app: &AppHandle, label: &str, on: bool) {
     let any = {
         let mut w = AUDIO_WANT.lock().unwrap();
@@ -3002,10 +3422,7 @@ fn set_audio_viz_for(app: &AppHandle, label: &str, on: bool) {
         }
         !w.is_empty()
     };
-    let app2 = app.clone();
-    audio::set_wanted(any, move |b| {
-        let _ = app2.emit("viz", b);
-    });
+    apply_audio_viz(app, any);
 }
 
 /// Music bars on or off (a page shows them while a song plays); bands arrive as "viz" events.
@@ -3314,6 +3731,11 @@ fn fit_window(app: AppHandle, state: tauri::State<'_, Arc<Shared>>, w: u32, h: u
             return;
         }
     }
+    // Clamp to the target monitor's physical bounds (fixes 1px fractional-DPI rounding overhang).
+    let (w, h) = match window_ctl::target_monitor_size() {
+        Some((mw, mh)) => (w.min(mw), h.min(mh)),
+        None => (w, h),
+    };
     let cur = win.outer_size().ok();
     let resized = cur.map(|s| s.width != w || s.height != h).unwrap_or(true);
     if resized {
@@ -3390,6 +3812,7 @@ fn slim_snapshot(full: &Snapshot) -> Snapshot {
         latency: full.latency.clone(),
         hotkey_ok: full.hotkey_ok,
         maximized: full.maximized,
+        game: full.game,
         animations: full.animations,
     }
 }
@@ -3470,6 +3893,15 @@ fn main() {
         )
     });
     log(format!("geo db: {:?}", geo.source));
+    let ai_enabled = settings::bool_at("ai.on", true);
+    let ai_initial: Vec<ai::Quota> = if ai_enabled {
+        ai_cached
+            .into_iter()
+            .filter(|q| settings::bool_at(&format!("ai.{}", q.tool), true))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let shared = Arc::new(Shared {
         geo,
         proxy: Mutex::new(ProxyState::default()),
@@ -3489,7 +3921,7 @@ fn main() {
         latency_history: Mutex::new(std::collections::VecDeque::new()),
         traffic: Mutex::new(traffic_book),
         group_score: Mutex::new(HashMap::new()),
-        ai: Mutex::new(ai_cached),
+        ai: Mutex::new(ai_initial),
         ai_trigger: AtomicBool::new(false),
         media: Arc::new(Mutex::new(None)),
         exit_trigger: AtomicBool::new(false),
@@ -3563,6 +3995,7 @@ fn main() {
             tour_restart,
             agents_get,
             agents_focus,
+            agents_dismiss,
             netdiag_get,
             netdiag_run,
             netdiag_fix,
@@ -3597,8 +4030,17 @@ fn main() {
                 .on_tray_icon_event(move |tray, ev| {
                     // left click: the manager window (right click opens the menu)
                     if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = ev {
-                        sh_tray2.ws.collapse_req.store(true, Ordering::SeqCst);
-                        open_manager_window(tray.app_handle(), "home");
+                        if sh_tray2.ws.expanded.load(Ordering::SeqCst) {
+                            sh_tray2.ws.collapse_req.store(true, Ordering::SeqCst);
+                            let app2 = tray.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                let app3 = app2.clone();
+                                let _ = app2.run_on_main_thread(move || open_manager_window(&app3, "home"));
+                            });
+                        } else {
+                            open_manager_window(tray.app_handle(), "home");
+                        }
                     }
                 })
                 .on_menu_event(move |app, ev| match ev.id.as_ref() {
@@ -3880,31 +4322,39 @@ fn main() {
                 let mono_ms = || origin.elapsed().as_millis() as u64;
                 let beat = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let inflight = Arc::new(AtomicBool::new(false));
+                let mut sent_at: Option<u64> = None;
                 let mut since: Option<u64> = None;
                 loop {
                     std::thread::sleep(Duration::from_millis(1000));
-                    if !inflight.swap(true, Ordering::SeqCst) {
-                        let b = beat.clone();
-                        let inf = inflight.clone();
-                        let o = origin;
-                        if h.run_on_main_thread(move || {
-                            b.store(o.elapsed().as_millis() as u64, Ordering::SeqCst);
-                            inf.store(false, Ordering::SeqCst);
-                        })
-                        .is_err()
-                        {
-                            inflight.store(false, Ordering::SeqCst);
-                        }
-                    }
                     let now = mono_ms();
-                    let last = beat.load(Ordering::SeqCst);
-                    let gap = now.saturating_sub(last);
-                    if inflight.load(Ordering::SeqCst) && gap > 2000 && since.is_none() {
-                        since = Some(last);
-                        log(format!("main thread: no response for {gap} ms"));
-                    } else if !inflight.load(Ordering::SeqCst) {
+                    // Check the PREVIOUS ping before dispatching a new one so normal latency never
+                    // triggers false stalls and recovery is observed immediately after completion.
+                    if inflight.load(Ordering::SeqCst) {
+                        let start = sent_at.unwrap_or(now);
+                        let gap = now.saturating_sub(start);
+                        if gap > 2000 && since.is_none() {
+                            since = Some(start);
+                            log(format!("main thread: no response for {gap} ms"));
+                        }
+                    } else {
                         if let Some(s) = since.take() {
+                            let last = beat.load(Ordering::SeqCst);
                             log(format!("main thread: responsive again after ~{} ms", last.saturating_sub(s)));
+                        }
+                        if !inflight.swap(true, Ordering::SeqCst) {
+                            sent_at = Some(now);
+                            let b = beat.clone();
+                            let inf = inflight.clone();
+                            let o = origin;
+                            if h.run_on_main_thread(move || {
+                                b.store(o.elapsed().as_millis() as u64, Ordering::SeqCst);
+                                inf.store(false, Ordering::SeqCst);
+                            })
+                            .is_err()
+                            {
+                                inflight.store(false, Ordering::SeqCst);
+                                sent_at = None;
+                            }
                         }
                     }
                 }

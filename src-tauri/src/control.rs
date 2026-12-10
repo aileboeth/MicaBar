@@ -45,6 +45,37 @@ fn clean_atom(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Sanitizer for Windows process paths / names: preserves `(` and `)` so 32-bit apps under
+/// `C:\Program Files (x86)\...` stay intact in standalone `PROCESS-PATH` rules and `matches()`.
+fn clean_path_atom(s: &str) -> Option<String> {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0' | ',') && !c.is_control())
+        .collect();
+    let t = cleaned.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Escapes a process path/name for mihomo `PROCESS-PATH-REGEX` / `PROCESS-NAME-REGEX` inside
+/// `AND,((...),...)` where literal `(` / `)` break mihomo's logic-rule parenthesis parser.
+fn escape_mihomo_logic_regex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    out.push_str("(?i)^");
+    for ch in s.chars() {
+        match ch {
+            '(' => out.push_str(r"\x28"),
+            ')' => out.push_str(r"\x29"),
+            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '[' | ']' | '{' | '}' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('$');
+    out
+}
+
 fn canon_ip(s: &str) -> Option<IpAddr> {
     let ip: IpAddr = s.trim().trim_matches(['[', ']']).parse().ok()?;
     Some(match ip {
@@ -82,11 +113,33 @@ pub struct Rule {
 
 impl Rule {
     fn key(&self) -> (String, String, String) {
-        (
-            self.kind.clone(),
-            self.process.clone().unwrap_or_default().to_lowercase(),
-            self.value.clone().unwrap_or_default().to_lowercase(),
-        )
+        let norm_proc = self
+            .process
+            .as_deref()
+            .and_then(clean_path_atom)
+            .map(|p| p.replace('/', "\\").to_lowercase())
+            .unwrap_or_default();
+        let norm_val = match self.kind.as_str() {
+            "suffix" | "process_suffix" => self
+                .value
+                .as_deref()
+                .and_then(clean_atom)
+                .map(|v| v.trim_start_matches('.').trim_end_matches('.').to_lowercase())
+                .unwrap_or_default(),
+            "domain" | "process_domain" => self
+                .value
+                .as_deref()
+                .and_then(clean_atom)
+                .map(|v| v.trim_end_matches('.').to_lowercase())
+                .unwrap_or_default(),
+            "ip" | "process_ip" => self
+                .value
+                .as_deref()
+                .and_then(Self::ip_cidr)
+                .unwrap_or_else(|| self.value.clone().unwrap_or_default().to_lowercase()),
+            _ => self.value.clone().unwrap_or_default().to_lowercase(),
+        };
+        (self.kind.clone(), norm_proc, norm_val)
     }
 
     /// Specificity level (1 = narrowest, matched first).
@@ -125,9 +178,17 @@ impl Rule {
         }
     }
 
-    fn proc_clause(p: &str) -> Option<String> {
-        let p = clean_atom(p)?;
-        if p.contains('\\') || p.contains('/') {
+    fn proc_clause(p: &str, in_and: bool) -> Option<String> {
+        let p = clean_path_atom(p)?;
+        let is_path = p.contains('\\') || p.contains('/');
+        if in_and && (p.contains('(') || p.contains(')')) {
+            let re = escape_mihomo_logic_regex(&p);
+            if is_path {
+                Some(format!("PROCESS-PATH-REGEX,{re}"))
+            } else {
+                Some(format!("PROCESS-NAME-REGEX,{re}"))
+            }
+        } else if is_path {
             Some(format!("PROCESS-PATH,{p}"))
         } else {
             Some(format!("PROCESS-NAME,{p}"))
@@ -137,7 +198,7 @@ impl Rule {
     /// The mihomo classical rule (without the target).
     pub fn line(&self) -> Option<String> {
         match self.kind.as_str() {
-            "process" => Self::proc_clause(self.process.as_deref()?),
+            "process" => Self::proc_clause(self.process.as_deref()?, false),
             "domain" => {
                 let v = clean_atom(self.value.as_deref()?)?;
                 Some(format!("DOMAIN,{v}"))
@@ -148,17 +209,17 @@ impl Rule {
             }
             "ip" => Self::ip_cidr(self.value.as_deref()?),
             "process_domain" => {
-                let pr = Self::proc_clause(self.process.as_deref()?)?;
+                let pr = Self::proc_clause(self.process.as_deref()?, true)?;
                 let v = clean_atom(self.value.as_deref()?)?;
                 Some(format!("AND,(({pr}),(DOMAIN,{v}))"))
             }
             "process_suffix" => {
-                let pr = Self::proc_clause(self.process.as_deref()?)?;
+                let pr = Self::proc_clause(self.process.as_deref()?, true)?;
                 let v = clean_atom(self.value.as_deref()?)?.trim_start_matches('.').to_string();
                 (!v.is_empty()).then(|| format!("AND,(({pr}),(DOMAIN-SUFFIX,{v}))"))
             }
             "process_ip" => {
-                let pr = Self::proc_clause(self.process.as_deref()?)?;
+                let pr = Self::proc_clause(self.process.as_deref()?, true)?;
                 let ip = Self::ip_cidr(self.value.as_deref()?)?;
                 Some(format!("AND,(({pr}),({ip}))"))
             }
@@ -169,7 +230,7 @@ impl Rule {
     /// Whether an active mihomo connection is covered by this rule (to close it after a change).
     fn matches(&self, c: &mihomo::MConn) -> bool {
         let m = &c.metadata;
-        let proc_ok = match self.process.as_deref().and_then(clean_atom) {
+        let proc_ok = match self.process.as_deref().and_then(clean_path_atom) {
             Some(p) => {
                 if p.contains('\\') || p.contains('/') {
                     let norm_p = p.replace('/', "\\");
@@ -573,7 +634,7 @@ fn parse_running_config(config_file: &Path) -> ParsedConfig {
                     .find(|p| !matches!(*p, "no-resolve" | "src" | "dst") && !p.is_empty())
             };
             let Some(t) = target else { continue };
-            if matches!(t, "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE") || t.ends_with(')') {
+            if matches!(t, "DIRECT" | "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF" | "PASS" | "COMPATIBLE") || t.ends_with(')') {
                 continue;
             }
             if !rule_groups.iter().any(|g| g == t) {
@@ -642,11 +703,15 @@ function main(config) {{
   const rawGroups = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
   const kinds = new Set(["select", "url-test", "fallback", "load-balance", "smart"]);
   const directish = new Set(["DIRECT"]);
-  const rejectish = new Set(["REJECT", "REJECT-DROP", "PASS"]);
-  for (const g of rawGroups) {{
-    if (!g || g.name === G || !Array.isArray(g.proxies) || !g.proxies.length) continue;
-    if (directish.has(g.proxies[0])) directish.add(g.name);
-    else if (rejectish.has(g.proxies[0])) rejectish.add(g.name);
+  const rejectish = new Set(["REJECT", "REJECT-DROP", "REJECT-TINYGIF", "PASS"]);
+  let changed = true;
+  while (changed) {{
+    changed = false;
+    for (const g of rawGroups) {{
+      if (!g || !g.name || g.name === G || !Array.isArray(g.proxies) || !g.proxies.length) continue;
+      if (!directish.has(g.name) && directish.has(g.proxies[0])) {{ directish.add(g.name); changed = true; }}
+      else if (!rejectish.has(g.name) && rejectish.has(g.proxies[0])) {{ rejectish.add(g.name); changed = true; }}
+    }}
   }}
   const existingGroups = rawGroups.filter((g) =>
     g && g.name && g.name !== G &&
@@ -675,24 +740,30 @@ function main(config) {{
     "exclude-filter": "(?i)^(DIRECT|REJECT)$"
   }};
   const groups = config["proxy-groups"] = [mbGroup, ...rawGroups.filter((g) => !(g && g.name === G))];
-  // policy of a rule line: last top-level field, skipping options such as no-resolve / src
+  // policy of a rule line: last top-level field, skipping options such as no-resolve / src / dst
   const policy = (rule) => {{
     const parts = [];
     let depth = 0, cur = "";
     for (const ch of String(rule)) {{
       if (ch === "(") depth++;
-      if (ch === ")") depth--;
+      if (ch === ")") depth = Math.max(0, depth - 1);
       if (ch === "," && depth === 0) {{ parts.push(cur.trim()); cur = ""; }} else cur += ch;
     }}
     parts.push(cur.trim());
-    while (parts.length > 2 && ["no-resolve", "src"].includes(parts[parts.length - 1])) parts.pop();
+    while (parts.length > 2 && ["no-resolve", "src", "dst"].includes(parts[parts.length - 1].toLowerCase())) parts.pop();
     return parts[parts.length - 1];
   }};
   const rest = (config.rules || []).filter((r) => !String(r).includes("micabar-"));
   const destTypes = new Set(["RULE-SET", "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
     "DOMAIN-WILDCARD", "GEOSITE", "GEOIP", "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "IP-ASN", "AND", "OR", "NOT"]);
   const ruleType = (r) => String(r).split(",")[0].trim().toUpperCase();
-  const isPrivateRule = (r) => /^GEOIP,\s*(LAN|PRIVATE)\b/i.test(String(r).trim());
+  const isPrivateRule = (r) => {{
+    const s = String(r).trim();
+    if (/^(GEOIP|GEOSITE),\s*(LAN|PRIVATE)\b/i.test(s)) return true;
+    if (/^RULE-SET,\s*[^,]*(private|lancidr|localareanetwork|\blan\b)/i.test(s)) return true;
+    if (/^IP-CIDR6?,\s*(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|::1\b|fc|fd|fe80:)/i.test(s)) return true;
+    return false;
+  }};
   let lastProxy = -1;
   rest.forEach((r, i) => {{
     const type = ruleType(r);
@@ -703,12 +774,13 @@ function main(config) {{
     const type = ruleType(r);
     return i > lastProxy && (destTypes.has(type) || type === "MATCH") && directish.has(policy(r));
   }});
-  if (at < 0) {{
-    // Subscriptions that put CN/DIRECT rules before proxy rules, or end with MATCH,Proxy
-    at = rest.findIndex((r) => destTypes.has(ruleType(r)) && !isPrivateRule(r) && directish.has(policy(r)));
+  if (at < 0 && lastProxy >= 0) {{
+    // Insert right after the subscription's last proxy rule so subscription per-service groups and
+    // early LAN/private rules keep priority over guard fallback rules.
+    at = lastProxy + 1;
   }}
   if (at < 0) {{
-    at = rest.findIndex((r) => destTypes.has(ruleType(r)) && directish.has(policy(r)));
+    at = rest.findIndex((r) => destTypes.has(ruleType(r)) && !isPrivateRule(r) && directish.has(policy(r)));
   }}
   if (at < 0) {{
     at = rest.findIndex((r) => ruleType(r) === "MATCH");
@@ -722,11 +794,23 @@ function main(config) {{
   // one loopback-only inbound per proxy group: traffic entering it skips the rules and goes
   // straight to that group, so MicaBar can measure every group's exit IP
   const listeners = (config.listeners || []).filter((l) => !String(l && l.name).startsWith("micabar-g"));
+  const usedPorts = new Set();
+  for (const k of ["mixed-port", "port", "socks-port", "redir-port", "tproxy-port"]) {{
+    const p = Number(config[k]);
+    if (Number.isInteger(p) && p > 0) usedPorts.add(p);
+  }}
+  for (const l of listeners) {{
+    const p = Number(l && l.port);
+    if (Number.isInteger(p) && p > 0) usedPorts.add(p);
+  }}
+  let nextPort = {listen_base};
   groups
     .filter((g) => g && kinds.has(String(g.type).toLowerCase()) && (g.name === G || (!directish.has(g.name) && !rejectish.has(g.name))))
     .slice(0, 80)
     .forEach((g, i) => {{
-      listeners.push({{ name: "micabar-g" + i, type: "mixed", listen: "127.0.0.1", port: {listen_base} + i, proxy: g.name, udp: false }});
+      while (usedPorts.has(nextPort)) nextPort++;
+      usedPorts.add(nextPort);
+      listeners.push({{ name: "micabar-g" + i, type: "mixed", listen: "127.0.0.1", port: nextPort++, proxy: g.name, udp: false }});
     }});
   config.listeners = listeners;
   return config;
@@ -745,11 +829,39 @@ pub fn override_current(data_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn read_override_list_strict(data_dir: &Path) -> Result<serde_yaml::Value, String> {
+    let p = data_dir.join("override.yaml");
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_yaml::from_str("items: []").unwrap());
+        }
+        Err(e) => return Err(crate::tr!("读取 override.yaml 失败: {0}", e)),
+    };
+    if text.trim().is_empty() {
+        return Ok(serde_yaml::from_str("items: []").unwrap());
+    }
+    let mut v: serde_yaml::Value =
+        serde_yaml::from_str(&text).map_err(|e| crate::tr!("解析 override.yaml 失败，为避免清空已有覆写已取消: {0}", e))?;
+    if v.is_null() {
+        return Ok(serde_yaml::from_str("items: []").unwrap());
+    }
+    let Some(map) = v.as_mapping_mut() else {
+        return Err(crate::i18n::t("override.yaml 格式不对"));
+    };
+    let items_key = serde_yaml::Value::String("items".into());
+    match map.get(&items_key) {
+        None | Some(serde_yaml::Value::Null) => {
+            map.insert(items_key, serde_yaml::Value::Sequence(Vec::new()));
+        }
+        Some(serde_yaml::Value::Sequence(_)) => {}
+        Some(_) => return Err(crate::i18n::t("override.yaml 格式不对")),
+    }
+    Ok(v)
+}
+
 fn read_override_list(data_dir: &Path) -> serde_yaml::Value {
-    std::fs::read_to_string(data_dir.join("override.yaml"))
-        .ok()
-        .and_then(|t| serde_yaml::from_str(&t).ok())
-        .unwrap_or_else(|| serde_yaml::from_str("items: []").unwrap())
+    read_override_list_strict(data_dir).unwrap_or_else(|_| serde_yaml::from_str("items: []").unwrap())
 }
 
 pub fn override_installed(data_dir: &Path) -> bool {
@@ -765,18 +877,13 @@ pub fn override_installed(data_dir: &Path) -> bool {
 }
 
 fn write_override(data_dir: &Path, install: bool) -> Result<(), String> {
-    let mut list = read_override_list(data_dir);
-    if list.get("items").and_then(|v| v.as_sequence()).is_none() {
-        list = serde_yaml::from_str("items: []").unwrap();
-    }
-    let items = list.get_mut("items").and_then(|v| v.as_sequence_mut()).ok_or(crate::i18n::t("override.yaml 格式不对"))?;
+    let mut list = read_override_list_strict(data_dir)?;
+    let items = list
+        .get_mut("items")
+        .and_then(|v| v.as_sequence_mut())
+        .ok_or(crate::i18n::t("override.yaml 格式不对"))?;
     items.retain(|it| !matches!(it.get("id").and_then(|v| v.as_str()), Some(OVERRIDE_ID) | Some(LEGACY_OVERRIDE_ID)));
-    for f in [format!("{LEGACY_OVERRIDE_ID}.js"), format!("{LEGACY_OVERRIDE_ID}.yaml")] {
-        let _ = std::fs::remove_file(data_dir.join("override").join(f));
-    }
     let file = data_dir.join("override").join(format!("{OVERRIDE_ID}.js"));
-    // the first versions wrote a YAML override
-    let _ = std::fs::remove_file(data_dir.join("override").join(format!("{OVERRIDE_ID}.yaml")));
     if install {
         let now = crate::now_ms();
         let item: serde_yaml::Value = serde_yaml::from_str(&format!(
@@ -786,23 +893,48 @@ fn write_override(data_dir: &Path, install: bool) -> Result<(), String> {
         items.push(item);
         std::fs::create_dir_all(data_dir.join("override")).map_err(|e| e.to_string())?;
         crate::settings::atomic_write(&file, override_js().as_bytes()).map_err(|e| crate::tr!("写入覆写失败: {0}", e))?;
-    } else {
-        let _ = std::fs::remove_file(&file);
     }
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let text = serde_yaml::to_string(&list).map_err(|e| e.to_string())?;
-    crate::settings::atomic_write(&data_dir.join("override.yaml"), text.as_bytes()).map_err(|e| crate::tr!("写入 override.yaml 失败: {0}", e))
+    crate::settings::atomic_write(&data_dir.join("override.yaml"), text.as_bytes())
+        .map_err(|e| crate::tr!("写入 override.yaml 失败: {0}", e))?;
+    // Only clean up legacy/removed override files AFTER override.yaml was written atomically.
+    if !install {
+        let _ = std::fs::remove_file(&file);
+    }
+    for f in [
+        format!("{LEGACY_OVERRIDE_ID}.js"),
+        format!("{LEGACY_OVERRIDE_ID}.yaml"),
+        format!("{OVERRIDE_ID}.yaml"),
+    ] {
+        let _ = std::fs::remove_file(data_dir.join("override").join(f));
+    }
+    Ok(())
 }
 
-fn backup(data_dir: &Path) -> Option<PathBuf> {
-    let src = data_dir.join("override.yaml");
-    if !src.exists() {
-        return None;
-    }
+struct OverrideBackup {
+    yaml: Option<PathBuf>,
+    js: Option<PathBuf>,
+}
+
+fn backup(data_dir: &Path) -> OverrideBackup {
     let dir = state_dir().join("backup");
-    let _ = std::fs::create_dir_all(&dir);
-    let dst = dir.join(format!("override-{}.yaml", crate::now_ms()));
-    std::fs::copy(&src, &dst).ok().map(|_| dst)
+    let ts = crate::now_ms();
+    let copy_if_exists = |src: PathBuf, name: String| -> Option<PathBuf> {
+        if !src.exists() {
+            return None;
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join(name);
+        std::fs::copy(&src, &dst).ok().map(|_| dst)
+    };
+    OverrideBackup {
+        yaml: copy_if_exists(data_dir.join("override.yaml"), format!("override-{ts}.yaml")),
+        js: copy_if_exists(
+            data_dir.join("override").join(format!("{OVERRIDE_ID}.js")),
+            format!("{OVERRIDE_ID}-{ts}.js"),
+        ),
+    }
 }
 
 #[link(name = "kernel32")]
@@ -1043,9 +1175,17 @@ pub fn providers_loaded(ctl: &Controller, secret: Option<&str>) -> Result<bool, 
 /// On install returns the controller of the restarted core.
 pub fn set_installed(install: bool, procs: &[(u32, String)], core_pids: &[u32], cfg: &CoreConfig) -> Result<Option<(Controller, Option<String>)>, String> {
     let cp = find_clash_party(procs).ok_or(crate::i18n::t("没有找到正在运行的 Clash Party"))?;
-    let home = core_pids.first().and_then(|p| core_home(*p)).or_else(|| {
-        cfg.file.as_ref().and_then(|f| Path::new(f).parent().map(|p| p.to_path_buf()))
+    let mihomo_pid = core_pids.iter().copied().find(|pid| {
+        procs
+            .iter()
+            .find(|(p, _)| *p == *pid)
+            .map(|(_, exe)| crate::proxy::is_mihomo_core(exe))
+            .unwrap_or(false)
     });
+    let home = mihomo_pid
+        .and_then(core_home)
+        .or_else(|| cfg.file.as_ref().and_then(|f| Path::new(f).parent().map(|p| p.to_path_buf())))
+        .or_else(|| Some(cp.data_dir.join("work")));
     log(format!(
         "control: {} override; exe={} elevated={} data={} home={:?}",
         if install { "install" } else { "remove" },
@@ -1063,15 +1203,12 @@ pub fn set_installed(install: bool, procs: &[(u32, String)], core_pids: &[u32], 
     }
     stop_party(&cp, core_pids, Some(cfg))?;
     if let Err(e) = write_override(&cp.data_dir, install) {
-        restore(&cp, bak.as_deref());
+        restore(&cp, &bak);
         let _ = start_party(&cp);
         return Err(e);
     }
     if let Err(e) = start_party(&cp) {
-        restore(&cp, bak.as_deref());
-        if install {
-            let _ = std::fs::remove_file(cp.data_dir.join("override").join(format!("{OVERRIDE_ID}.js")));
-        }
+        restore(&cp, &bak);
         return Err(e);
     }
     if !install {
@@ -1090,20 +1227,21 @@ pub fn set_installed(install: bool, procs: &[(u32, String)], core_pids: &[u32], 
             let cores: Vec<u32> = crate::proxy::client_name(&procs2).1;
             let cfg2 = mihomo::read_config();
             let _ = stop_party(&cp2, &cores, Some(&cfg2));
-            restore(&cp2, bak.as_deref());
-            let _ = std::fs::remove_file(cp2.data_dir.join("override").join(format!("{OVERRIDE_ID}.js")));
+            restore(&cp2, &bak);
             let _ = start_party(&cp2);
             Err(crate::tr!("Clash Party 没能加载出口控制覆写，已还原原来的设置（{0}）", e))
         }
     }
 }
 
-fn restore(cp: &ClashParty, bak: Option<&Path>) {
-    let dst = cp.data_dir.join("override.yaml");
+fn restore_file(dst: &Path, bak: Option<&Path>) {
     match bak {
         Some(b) => {
+            if let Some(p) = dst.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
             if let Ok(bytes) = std::fs::read(b) {
-                let _ = crate::settings::atomic_write(&dst, &bytes);
+                let _ = crate::settings::atomic_write(dst, &bytes);
             } else {
                 let _ = std::fs::copy(b, dst);
             }
@@ -1112,6 +1250,14 @@ fn restore(cp: &ClashParty, bak: Option<&Path>) {
             let _ = std::fs::remove_file(dst);
         }
     }
+}
+
+fn restore(cp: &ClashParty, bak: &OverrideBackup) {
+    restore_file(&cp.data_dir.join("override.yaml"), bak.yaml.as_deref());
+    restore_file(
+        &cp.data_dir.join("override").join(format!("{OVERRIDE_ID}.js")),
+        bak.js.as_deref(),
+    );
 }
 
 // ---------- rules ----------
@@ -1157,15 +1303,23 @@ pub fn ensure_guard_files(home: &Path) -> Result<(), String> {
 
 pub fn reload_guard(ctl: &Controller, secret: Option<&str>) -> Result<(), String> {
     for (n, _, _) in GUARD_PROVIDERS {
-        mihomo::request(ctl, "PUT", &format!("/providers/rules/{n}"), None, secret).map_err(|e| crate::tr!("刷新规则集 {0} 失败: {1}", n, e))?;
+        mihomo::request_with_timeout(ctl, "PUT", &format!("/providers/rules/{n}"), None, secret, Duration::from_secs(8))
+            .map_err(|e| crate::tr!("刷新规则集 {0} 失败: {1}", n, e))?;
     }
     Ok(())
 }
 
 pub fn reload_providers(ctl: &Controller, secret: Option<&str>) -> Result<(), String> {
     for (l, t) in provider_names() {
-        mihomo::request(ctl, "PUT", &format!("/providers/rules/micabar-{l}-{t}"), None, secret)
-            .map_err(|e| crate::tr!("刷新规则集 micabar-{0}-{1} 失败: {2}", l, t, e))?;
+        mihomo::request_with_timeout(
+            ctl,
+            "PUT",
+            &format!("/providers/rules/micabar-{l}-{t}"),
+            None,
+            secret,
+            Duration::from_secs(8),
+        )
+        .map_err(|e| crate::tr!("刷新规则集 micabar-{0}-{1} 失败: {2}", l, t, e))?;
     }
     Ok(())
 }
@@ -1185,7 +1339,7 @@ pub fn close_matching(ctl: &Controller, secret: Option<&str>, rule: &Rule) -> us
 static RULE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn upsert(rules: &mut Vec<Rule>, kind: &str, process: Option<String>, value: Option<String>, target: &str) -> Rule {
-    let process = process.as_deref().and_then(clean_atom);
+    let process = process.as_deref().and_then(clean_path_atom);
     let value = value.as_deref().and_then(clean_atom);
     let now = crate::now_ms();
     let probe = Rule { id: String::new(), kind: kind.into(), process, value, target: target.into(), created: now };
@@ -1291,7 +1445,13 @@ pub fn nodes(ctl: &Controller, secret: Option<&str>) -> Result<Nodes, String> {
 
 pub fn test_delays(ctl: &Controller, secret: Option<&str>) -> Result<(), String> {
     let url = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
-    mihomo::get(ctl, &format!("/group/{GROUP}/delay?url={url}&timeout=3000"), secret).map(|_| ())
+    mihomo::get_with_timeout(
+        ctl,
+        &format!("/group/{GROUP}/delay?url={url}&timeout=3000"),
+        secret,
+        Duration::from_secs(8),
+    )
+    .map(|_| ())
 }
 
 pub fn select(ctl: &Controller, secret: Option<&str>, name: &str) -> Result<(), String> {

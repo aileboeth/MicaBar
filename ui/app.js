@@ -271,6 +271,21 @@ function measurePill(fn) {
   }
 }
 
+// Length of the sideways pill (left / right dock). It can only be measured while the island lays
+// it out sideways (.vertical, i.e. collapsed): while the panel or a card is open the pill is laid
+// out flat, so the last sideways measurement is used (measured once with .vertical if there is none).
+let pillVLen = 0;
+function verticalPillLen() {
+  if (island.classList.contains("vertical")) return (pillVLen = measurePill(() => pill.scrollHeight));
+  if (pillVLen) return pillVLen;
+  island.classList.add("vertical");
+  try {
+    return (pillVLen = measurePill(() => pill.scrollHeight));
+  } finally {
+    island.classList.remove("vertical");
+  }
+}
+
 function pillWidth() {
   // fixed width from settings, else the natural width of the content (up to the max width)
   const fixed = sz("pillW");
@@ -286,16 +301,27 @@ function pillWidth() {
 let fitted = "";
 let watchedDpr = 0;
 let fitDprTimer = 0;
+// The new monitor's size (CSS px) from "monitor-changed": the event comes right after the window
+// moved, before WebView2 has updated window.screen, so until screen reports that size it wins.
+let monHint = null;
+function screenDims() {
+  const s = { w: screen.width, h: screen.height, aw: screen.availWidth || 1920, ah: screen.availHeight || 1080 };
+  if (!monHint) return s;
+  if (Math.abs(s.w - monHint.w) <= 1 && Math.abs(s.h - monHint.h) <= 1) { monHint = null; return s; } // caught up
+  // work area: the new monitor minus the old one's taskbar strip (the best guess until then)
+  return { w: monHint.w, h: monHint.h, aw: Math.max(200, monHint.w - (s.w - s.aw)), ah: Math.max(200, monHint.h - (s.h - s.ah)) };
+}
 function fitWindow() {
   if (MANAGER) return;
   const dpr = window.devicePixelRatio || 1;
-  const maxW = Math.floor((screen.availWidth || 1920) * 0.98), maxH = Math.floor((screen.availHeight || 1080) * 0.95);
+  const sc = screenDims();
+  const maxW = Math.floor(sc.aw * 0.98), maxH = Math.floor(sc.ah * 0.95);
   let w = Math.min(maxW, (editing ? SIZE_LIMITS.panelW[1] : Math.max(panelW(), sz("pillW"), sz("pillMaxW"))) + 40);
   let h = Math.min(maxH, (editing ? SIZE_LIMITS.panelH[1] : panelH()) + 30);
   // the window spans the whole docked edge (transparent and click-through outside the island),
   // so the island can sit at either end or slide between them without the window moving
-  if (shape().vertical) h = screen.height;
-  else w = screen.width;
+  if (shape().vertical) h = sc.h;
+  else w = sc.w;
   const key = `${w}x${h}@${dpr}`;
   if (key === fitted) return;
   fitted = key;
@@ -403,6 +429,8 @@ function shape() {
   let style = sget("shape.style", "capsule");
   // a fullscreen game / video counts too (no hint first: nobody reads the pill mid-game)
   if ((maximized || gameOn) && sget("shape.lineWhenMaximized", false) && (gameOn || Date.now() >= maxHint.until)) style = "line";
+  // editing the layout: the pill shows as a pill (a line has no size to drag)
+  if (editing && style === "line") style = "capsule";
   const vertical = dock === "left" || dock === "right";
   if (vertical && style === "capsule") style = "notch"; // a sideways capsule = a notch on that edge
   return { style, dock, vertical };
@@ -416,7 +444,7 @@ function islandRect(open) {
   if (open) {
     w = Math.min(W - 8, panelW());
     h = Math.min(H - 8, panelHNow);
-  } else if (tour.on && !nst.on && !fling.active) {
+  } else if (tour.on && !nst.on && !fling.active && !editing) {
     // the tour's card (any shape / edge)
     w = Math.min(W - 16, TOUR_W);
     h = Math.min(H - 16, Math.max(sz("pillH"), tour.h || 150));
@@ -429,13 +457,13 @@ function islandRect(open) {
   } else if (vertical) {
     w = sz("pillH") + 4;
     const fixedV = sz("pillW");
-    h = fixedV > 0 ? Math.max(60, Math.min(H - 16, fixedV)) : Math.max(60, Math.min(H - 16, measurePill(() => pill.scrollHeight)));
+    h = fixedV > 0 ? Math.max(60, Math.min(H - 16, fixedV)) : Math.max(60, Math.min(H - 16, verticalPillLen()));
   } else {
     w = pillWidth();
     h = sz("pillH");
   }
   // capsule floats 6px off the edge; notch and line sit on it; an expanded panel floats unless notch
-  const card = nst.on || (tour.on && !fling.active);
+  const card = nst.on || (tour.on && !fling.active && !editing);
   const gap = open ? (style === "notch" ? 0 : 6) : style === "capsule" || (card && style === "line") ? 6 : 0;
   let x = (W - w) / 2, y = (H - h) / 2;
   if (dock === "top") y = gap;
@@ -480,7 +508,7 @@ function reportRect() {
   // the thin line gets a bigger hover zone than it looks
   const pillR = phys(c, c.style === "line" ? 10 : 4);
   const panelR = phys(p, 4);
-  const card = nst.on || (tour.on && !fling.active);
+  const card = nst.on || (tour.on && !fling.active && !editing);
   const glassActive = !!(glassWanted && !gameOn && !fling.free && (expanded || card || c.style !== "line"));
   const key = [...pillR, ...panelR].map((v) => Math.round(v)).join(",") + "|" + (glassActive ? 1 : 0);
   if (key === lastHitKey) return;
@@ -498,7 +526,7 @@ function applySize() {
   }
   document.documentElement.style.setProperty("--pill-h", sz("pillH") + "px");
   const { style, dock, vertical } = shape();
-  const card = nst.on || (tour.on && !fling.active);
+  const card = nst.on || (tour.on && !fling.active && !editing);
   const fixedW = !vertical && sz("pillW") > 0;
   if (!fixedW) {
     pill.style.width = "";
@@ -774,29 +802,58 @@ function brandInSvg(tool, c, s) {
 }
 const ringLevel = (used) => (used >= Number(sget("ai.ring.crit", 85)) ? "crit" : used >= Number(sget("ai.ring.warn", 60)) ? "warn" : "ok");
 
-// The windows a tool's ring shows: [outer, inner?] from its setting (both | first | second | max).
-function ringWindows(q) {
-  const ws = (q.windows || []).filter((w) => w && w.used != null);
-  if (!ws.length) return [];
-  const mode = sget(`ai.ring.mode.${q.tool}`, "both");
-  if (mode === "max") return [ws.reduce((a, b) => (b.used > a.used ? b : a))];
-  // several pools (Antigravity: Gemini, Claude / GPT, each with 5 h + weekly): the busier pool
-  if (ws.some((w) => w.group)) {
-    const busiest = ws.reduce((a, b) => (b.used > a.used ? b : a)).group;
-    const pool = ws.filter((w) => w.group === busiest);
-    if (mode === "first") return [pool[0]];
-    if (mode === "second") return [pool[1] || pool[0]];
-    return pool.slice(0, 2);
+// A window whose reset time has passed counts as unused until the next query brings fresh numbers
+// (the backend re-queries soon after a reset), instead of staying red at 100 %.
+const isReset = (w) => !!(w.resetsAt && w.resetsAt <= Date.now());
+const usedNow = (w) => (isReset(w) ? 0 : Math.max(0, Math.min(100, Number(w.used) || 0)));
+const busiestOf = (ws) => ws.reduce((a, b) => (usedNow(b) > usedNow(a) ? b : a));
+
+// The quota pool a window draws from: its group (Antigravity: "Gemini", "Claude / GPT"). Antigravity's
+// per-model fallback list has no groups, so its models are sorted into the same two pools by name.
+function poolOf(q, w) {
+  if (w.group) return w.group;
+  if (q.tool !== "antigravity") return "";
+  if (/gemini/i.test(w.label)) return "Gemini";
+  if (/claude|gpt|openai/i.test(w.label)) return "Claude / GPT";
+  return "";
+}
+
+// A tool's pools in order: [{ name, ws }]; a tool with one quota gets one pool without a name.
+function quotaPools(q) {
+  const pools = new Map();
+  for (const w of q.windows || []) {
+    if (!w || w.used == null) continue;
+    const p = poolOf(q, w);
+    if (!pools.has(p)) pools.set(p, []);
+    pools.get(p).push(w);
   }
+  // fixed order, not the reply's: the settings promise outer = Gemini, inner = Claude / GPT, and
+  // the per-model fallback lists Claude before Gemini (alphabetical)
+  const rank = (name) => (name === "Gemini" ? 0 : name === "Claude / GPT" ? 1 : 2);
+  const all = [...pools].map(([name, ws]) => ({ name, ws })).sort((a, b) => rank(a.name) - rank(b.name));
+  // several pools: only the named ones get a ring (leftover models stay in the list)
+  return all.length > 1 ? all.filter((p) => p.name).slice(0, 2) : all;
+}
+
+// The windows one pool's ring draws, from the tool's setting (both | first | second | max):
+// [outer, inner?]. A per-model list (no 5 h / weekly windows) shows its busiest model.
+function pickWindows(ws, mode) {
+  if (!ws.length) return [];
+  const perModel = !ws[0].group && ws.length > 2;
+  if (mode === "max" || perModel) return [busiestOf(ws)];
   if (mode === "first") return [ws[0]];
   if (mode === "second") return [ws[1] || ws[0]];
-  if (mode === "max") return [ws.reduce((a, b) => (b.used > a.used ? b : a))];
   return ws.slice(0, 2);
 }
 
+// The rings a tool shows: one per pool, each with the windows it draws.
+function ringPools(q) {
+  const mode = sget(`ai.ring.mode.${q.tool}`, "both");
+  return quotaPools(q).map((p) => ({ ...p, ring: pickWindows(p.ws, mode) })).filter((p) => p.ring.length);
+}
+
 // SVG ring: one arc per window (outer = first), the tool's mark (or given text) in the middle.
-function ringSvg(q, size, stroke, center) {
-  const ws = ringWindows(q);
+function ringSvg(q, ws, size, stroke, center) {
   const c = size / 2;
   // the hole inside the innermost arc
   const hole = 2 * (c - stroke - Math.max(0, ws.length - 1) * (stroke + 1.5));
@@ -806,21 +863,32 @@ function ringSvg(q, size, stroke, center) {
   const arcs = ws.map((w, i) => {
     const r = c - stroke / 2 - i * (stroke + 1.5);
     const len = 2 * Math.PI * r;
-    const pct = Math.max(0, Math.min(100, w.used));
+    const pct = usedNow(w);
     return `<circle class="rg-track" cx="${c}" cy="${c}" r="${r}" stroke-width="${stroke}"/>` +
       (pct > 0 ? `<circle class="rg-arc ${ringLevel(pct)}" cx="${c}" cy="${c}" r="${r}" stroke-width="${stroke}" stroke-dasharray="${(len * pct) / 100} ${len}" transform="rotate(-90 ${c} ${c})"/>` : "");
   }).join("");
   return `<svg class="ring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">${arcs}${mid}</svg>`;
 }
 
-// pill item: ring + the share used (both windows: "44/12%")
+// every window with its share used, for a tooltip
+function quotaTitle(q) {
+  const lines = (q.windows || []).filter((w) => w && w.used != null)
+    .map((w) => `${w.label}  ${Math.round(usedNow(w))}%${isReset(w) ? ` · ${tr("已重置")}` : ""}`);
+  return [q.name, ...lines].join("\n");
+}
+
+// pill item: ring + the share used (both windows: "44/12%"). Several pools (Antigravity) share one
+// ring, one arc per pool (outer = Gemini, inner = Claude / GPT), so a used-up pool never hides the
+// other; each pool's arc is its busier window unless the setting picks the short or long one.
 function ringPill(q) {
   if (!q.windows?.length || (q.status !== "ok" && q.status !== "stale")) return "";
-  const ws = ringWindows(q);
-  if (!ws.length) return "";
+  const pools = ringPools(q);
+  if (!pools.length) return "";
+  const mode = sget(`ai.ring.mode.${q.tool}`, "both");
+  const ws = pools.length > 1 ? pools.map((p) => pickWindows(p.ws, mode === "both" ? "max" : mode)[0]) : pools[0].ring;
   const size = Math.max(20, Math.round(sz("pillH") * 0.6));
-  const nums = ws.map((w, i) => (i ? `<span class="rg-sub">/${Math.round(w.used)}</span>` : Math.round(w.used))).join("");
-  return `<span class="ring-item ${q.status}">${ringSvg(q, size, ws.length > 1 ? 2.5 : 3)}<span class="mono">${nums}%</span></span>`;
+  const nums = ws.map((w, i) => (i ? `<span class="rg-sub">/${Math.round(usedNow(w))}</span>` : Math.round(usedNow(w)))).join("");
+  return `<span class="ring-item ${q.status}" title="${esc(quotaTitle(q))}">${ringSvg(q, ws, size, ws.length > 1 ? 2.5 : 3)}<span class="mono">${nums}%</span></span>`;
 }
 
 // ---------- rotating slot (exits per group, now playing, AI quota, speed, latency) ----------
@@ -1024,7 +1092,13 @@ listen("agents", (e) => {
   if (expanded) renderLiveBar();
   if (expanded && tab === "ai") renderList(true);
 });
-invoke("agents_get").then((l) => { agents = l || []; renderPill(); }).catch(() => {});
+invoke("agents_get").then((l) => {
+  agents = l || [];
+  if (document.hidden) { dirtyOnShow = true; return; }
+  renderPill();
+  if (expanded) renderLiveBar();
+  if ((expanded || MANAGER) && tab === "ai") renderList(true);
+}).catch(() => {});
 
 // ----- network diagnosis -----
 
@@ -1110,8 +1184,7 @@ function startDiag() {
 }
 
 function openDiagSheet(run) {
-  sheetApp = null;
-  diagSheetOpen = true;
+  // the open sheet's onClose runs inside Sheet.open: set this sheet's state after it
   Sheet.open($("panel"), diagSheetHtml(), {
     fit: true,
     onClose: () => { diagSheetOpen = false; measurePanel(); },
@@ -1131,6 +1204,8 @@ function openDiagSheet(run) {
       }).catch((err) => { b.disabled = false; toast(String(err), true); });
     },
   });
+  sheetApp = null;
+  diagSheetOpen = true;
   measurePanel();
   // a fresh check unless one just ran (or is running)
   const fresh = diag.last && Date.now() - diag.last.at < 15_000;
@@ -1211,6 +1286,7 @@ function agentsSectionHtml() {
       <div class="ag-main"><b>${esc(a.project)}</b><span>${a.state === "ask" ? esc(a.ask || tr("等你确认")) : tr("正在工作")}</span></div>
       <span class="ag-time mono" data-ag-started="${a.started}">${elapsed(Date.now() - a.started)}</span>
       <button class="${a.state === "ask" ? "primary" : "ghost"}" data-do="agent-focus" data-id="${esc(a.id)}">${a.state === "ask" ? tr("去确认") : tr("切过去")}</button>
+      <button class="ag-x" data-do="agent-dismiss" data-id="${esc(a.id)}" title="${esc(tr("移除这一条（任务早已结束却一直显示时用）"))}" aria-label="${esc(tr("移除这一条（任务早已结束却一直显示时用）"))}">✕</button>
     </div>`).join("");
   return `<div class="ag-list"><div class="ag-h">${tr("进行中")}<span>${agents.length}</span></div>${rows}</div>`;
 }
@@ -1381,7 +1457,7 @@ function renderPill() {
       clearTimeout(pillSizeTimer);
       pillSizeTimer = setTimeout(() => {
         pillSizeTimer = 0;
-        if (expanded || nst.on || (tour.on && !fling.active)) return;
+        if (expanded || nst.on || (tour.on && !fling.active && !editing)) return;
         const s = shape();
         if (s.style === "line") return;
         if (s.vertical || Math.abs(pillWidth() - (lastIslandRect?.w || 0)) >= 4) applySize();
@@ -1642,7 +1718,8 @@ function noteAction(btn) {
     n.doneWarn = /^warn:/.test(msg || "");
     msg = (msg || "").replace(/^warn:/, "");
     n.doneMsg = msg;
-    if (nst.on && noteById(nst.active[0])?.id === id) { renderNote(); armNoteTimer(n.doneWarn ? 8000 : 2500); }
+    // on screen as the front card, or as any card of the fanned-out stack: redraw the cards
+    if (nst.on && nst.active.includes(id)) { renderNote(); armNoteTimer(n.doneWarn ? 8000 : 2500); }
     else if (msg) say(msg, n.doneWarn);
     fnLoad(true);
     afterNotesChange();
@@ -1751,6 +1828,32 @@ listen("notes-read", (e) => {
     nst.active = nst.active.filter((id) => noteById(id)?.key !== key);
     renderNote();
   }
+  afterNotesChange();
+});
+// The other window (island <-> manager) dismissed, read, opened or acted on notes:
+// { op: "dismiss", ids } (empty ids = all) | { op: "read", ids } | { op: "settle", id }.
+// Our own changes come back too; applying them again changes nothing.
+listen("notes-sync", (e) => {
+  const p = e.payload || {};
+  const ids = Array.isArray(p.ids) ? p.ids : p.id != null ? [p.id] : [];
+  const has = (n) => ids.includes(n.id);
+  if (p.op === "dismiss") {
+    notes = ids.length ? notes.filter((n) => !has(n)) : [];
+    if (nst.on) {
+      nst.active = ids.length ? nst.active.filter((i) => !ids.includes(i)) : [];
+      if (nst.active.length) renderNote();
+      else hideNotes();
+    }
+  } else if (p.op === "read" || p.op === "settle") {
+    let changed = false;
+    for (const n of notes) {
+      if (!has(n)) continue;
+      if (!n.read) { n.read = true; changed = true; }
+      if (p.op === "settle" && n.actions?.length) { n.actions = []; changed = true; }
+    }
+    if (!changed) return;
+    if (nst.on) renderNote();
+  } else return;
   afterNotesChange();
 });
 invoke("notify_list").then((l) => { notes = l || []; afterNotesChange(); }).catch(() => {});
@@ -2506,6 +2609,10 @@ const speedHist = { t: [], up: [], down: [] };
 const appHist = new Map(); // key -> { name, path, exe, up: [], down: [] } aligned with speedHist
 
 function recordSpeed(s) {
+  // the full snapshot fetched on expanding repeats the second the last event already brought
+  const lastT = speedHist.t[speedHist.t.length - 1];
+  // (equal only: a clock stepped back must not stop the history)
+  if (s.ts != null && s.ts === lastT) return;
   speedHist.t.push(s.ts);
   speedHist.up.push(s.up || 0);
   speedHist.down.push(s.down || 0);
@@ -2515,9 +2622,9 @@ function recordSpeed(s) {
     if (a.isProxy) continue;
     let h = appHist.get(a.key);
     if (!h) {
-      h = { name: a.name, path: a.path, exe: a.exe, up: new Array(len - 1).fill(0), down: new Array(len - 1).fill(0) };
+      h = { name: a.name, path: a.path, exe: a.exe, icon: a.icon, up: new Array(len - 1).fill(0), down: new Array(len - 1).fill(0) };
       appHist.set(a.key, h);
-    }
+    } else if (a.icon && h.icon !== a.icon) h.icon = a.icon; // the icon can arrive after the first sighting
     h.up.push(a.up || 0);
     h.down.push(a.down || 0);
     seen.add(a.key);
@@ -2689,7 +2796,7 @@ function reconcileSpeed(list) {
   for (const a of apps) {
     seen.add(a.key);
     const series = a.up.slice(-n).map((u, i) => u + a.down.slice(-n)[i]);
-    const sparkHtml = Charts.spark(series, 110, 24, "s1", true);
+    const sparkHtml = Charts.spark(series, 110, 24, "s1", true, a.key);
     const spdHtml = speedHtml(a.up[a.up.length - 1], a.down[a.down.length - 1]);
     const iconKey = `${a.icon || a.path || ""}|${icons.get(a.icon || a.path) || ""}|${a.name || a.exe || ""}`;
     let row = existing.get(a.key);
@@ -2765,8 +2872,7 @@ function sheetSync() {
 
 function openAppSheet(key) {
   if (!appHist.get(key)) return;
-  sheetApp = key;
-  diagSheetOpen = false;
+  // the open sheet's onClose runs inside Sheet.open: set this sheet's state after it
   Sheet.open($("panel"), "", {
     onClose: () => { sheetApp = null; document.querySelectorAll(".sp-row.open").forEach((r) => r.classList.remove("open")); measurePanel(); },
     onClick: (e) => {
@@ -2790,6 +2896,8 @@ function openAppSheet(key) {
       }
     },
   });
+  sheetApp = key;
+  diagSheetOpen = false;
   document.querySelectorAll(".sp-row").forEach((r) => r.classList.toggle("open", r.dataset.sheetApp === key));
   measurePanel();
   sheetSync();
@@ -2816,12 +2924,19 @@ try { trafficSort = localStorage.getItem("mb-traffic-sort") || "total"; } catch 
 let trafficData = null;
 let trafficAt = 0;
 let trafficVer = 0;
+let trafficSeq = 0; // replies can arrive out of order (range switched quickly): only the newest counts
 
 function loadTraffic(force) {
   if (!force && Date.now() - trafficAt < 10_000) return;
   trafficAt = Date.now();
+  const seq = ++trafficSeq;
   invoke("traffic_query", { days: trafficDays, day: trafficDays > 1 ? trafficDay : null })
-    .then((r) => { trafficData = r; trafficVer++; if (tab === "traffic" || tab === "home") renderList(true); })
+    .then((r) => {
+      if (seq !== trafficSeq) return;
+      trafficData = r;
+      trafficVer++;
+      if (tab === "traffic" || tab === "home") renderList(true);
+    })
     .catch(() => {});
 }
 
@@ -2997,11 +3112,12 @@ function untilText(ms) {
 // one meter per usage window: the share used, coloured only past the warning thresholds
 // Models that share one quota (same share used, same reset) become one row: Antigravity lists
 // every model and variant ("Gemini 4 Neon (High)", "(Low)"…), mostly drawing from a few pools.
-function groupWindows(ws) {
+// Never merges across pools (Gemini and Claude / GPT stay separate rows even at the same share).
+function groupWindows(q, ws) {
   const groups = new Map();
   for (const w of ws) {
-    const key = `${Math.round(w.used)}|${w.resetsAt ? Math.round(w.resetsAt / 60000) : ""}`;
-    if (!groups.has(key)) groups.set(key, { used: w.used, resetsAt: w.resetsAt, members: [] });
+    const key = `${poolOf(q, w)}|${Math.round(usedNow(w))}|${w.resetsAt ? Math.round(w.resetsAt / 60000) : ""}`;
+    if (!groups.has(key)) groups.set(key, { pool: poolOf(q, w), used: w.used, resetsAt: w.resetsAt, members: [] });
     groups.get(key).members.push(w);
   }
   return [...groups.values()].map((g) => {
@@ -3009,8 +3125,17 @@ function groupWindows(ws) {
     const families = [...new Set(labels.map((l) => l.replace(/\s*[(（].*$/, "").trim() || l))];
     const label = labels.length === 1 ? labels[0] : families.length === 1 ? families[0] : `${tr("{0} 等", families[0])}`;
     const count = labels.length === 1 ? "" : families.length === 1 ? `${tr("{0} 档", labels.length)}` : `${tr("{0} 个模型", labels.length)}`;
-    return { label, count, used: g.used, resetsAt: g.resetsAt, members: g.members, title: labels.join(tr("、")) };
-  }).sort((a, b) => b.used - a.used);
+    return { label, count, pool: g.pool, used: g.used, resetsAt: g.resetsAt, members: g.members, title: labels.join(tr("、")) };
+  }).sort((a, b) => usedNow(b) - usedNow(a));
+}
+
+// The first n rows, but every pool keeps at least one, so a lightly used pool isn't pushed out of
+// sight by a busy one. Stays in busiest-first order.
+function topPerPool(groups, n) {
+  const pick = new Set();
+  for (const g of groups) if (![...pick].some((p) => p.pool === g.pool)) pick.add(g);
+  for (const g of groups) if (pick.size < n) pick.add(g);
+  return groups.filter((g) => pick.has(g));
 }
 
 const aiExpanded = new Set();
@@ -3018,12 +3143,12 @@ const GROUP_FROM = 6; // this many windows or more (Antigravity's per-model list
 
 function quotaBars(q, compact, ringed = []) {
   let rows = q.windows.map((w) => ({ ...w, members: [w], title: w.label }));
-  if (q.windows.length >= GROUP_FROM) rows.sort((a, b) => b.used - a.used); // expanded: busiest first
+  if (q.windows.length >= GROUP_FROM) rows.sort((a, b) => usedNow(b) - usedNow(a)); // expanded: busiest first
   let more = "";
   if (q.windows.length >= GROUP_FROM && !(aiExpanded.has(q.tool) && !compact)) {
-    const groups = groupWindows(q.windows);
-    rows = groups.slice(0, 3);
-    const hidden = groups.slice(3).reduce((n, g) => n + g.members.length, 0);
+    const groups = groupWindows(q, q.windows);
+    rows = topPerPool(groups, 3);
+    const hidden = groups.filter((g) => !rows.includes(g)).reduce((n, g) => n + g.members.length, 0);
     if (!compact) {
       more = `<button class="q-more" data-ai-more="${esc(q.tool)}">${tr("{0}展开全部 {1} 个模型", hidden ? `${tr("还有 {0} 个模型，", hidden)}` : "", q.windows.length)}</button>`;
     }
@@ -3031,10 +3156,13 @@ function quotaBars(q, compact, ringed = []) {
     more = `<button class="q-more" data-ai-more="${esc(q.tool)}">${tr("收起")}</button>`;
   }
   return rows.map((w) => {
-    const pct = Math.max(0, Math.min(100, w.used));
-    const pos = ringed.findIndex((r) => w.members.includes(r));
-    const where = pos < 0 ? "" : ringed.length > 1 ? (pos ? tr(" · 内圈") : tr(" · 外圈")) : tr(" · 环");
-    return `<div class="qrow ${compact ? "compact" : ""}">
+    const pct = usedNow(w);
+    // ringed: the pools' rings; where this row sits in its pool's ring
+    const ring = ringed.find((p) => p.ring.some((r) => w.members.includes(r)))?.ring || [];
+    const pos = ring.findIndex((r) => w.members.includes(r));
+    const where = pos < 0 ? "" : ring.length > 1 ? (pos ? tr(" · 内圈") : tr(" · 外圈")) : tr(" · 环");
+    // past its reset time: empty and dimmed until the next query
+    return `<div class="qrow ${compact ? "compact" : ""}${isReset(w) ? " reset" : ""}">
       <span class="q-name" title="${esc(w.title + where)}"><span class="q-lab">${esc(w.label)}</span>${w.count ? `<span class="q-cnt">${esc(w.count)}</span>` : ""}${where ? `<span class="q-where">${where}</span>` : ""}</span>
       <span class="meter" role="meter" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100"><i class="${quotaClass(pct)}" style="width:${pct}%"></i></span>
       <span class="q-pct mono">${Math.round(pct)}%</span>
@@ -3045,14 +3173,17 @@ function quotaBars(q, compact, ringed = []) {
 
 function aiCard(q, compact) {
   const st = q.status === "stale" ? `<span class="q-stale" title="${esc(q.message || "")}">${tr("上次数据 · {0}", ago(q.at))}</span>` : "";
-  const ringed = !compact && q.windows?.length ? ringWindows(q) : [];
+  const ringed = !compact && q.windows?.length ? ringPools(q) : [];
   const bars = q.windows?.length
     ? quotaBars(q, compact, ringed)
     : `<div class="q-msg ${q.status === "error" ? "bad" : ""}">${esc(q.message || tr("暂无数据"))}</div>`;
-  // big ring on the left (the share used of its outer window in the middle), the windows on the right
-  const body = ringed.length
-    ? `<div class="ai-body">${ringSvg(q, 88, ringed.length > 1 ? 7 : 9, `${Math.round(ringed[0].used)}%`)}<div class="ai-rows">${bars}</div></div>`
-    : bars;
+  // big ring on the left (the share used of its outer window in the middle), the windows on the right;
+  // several pools (Antigravity): a smaller ring per pool with its name, one above the other
+  const one = (p, size) => ringSvg(q, p.ring, size, p.ring.length > 1 ? (size > 80 ? 7 : 6) : (size > 80 ? 9 : 7), `${Math.round(usedNow(p.ring[0]))}%`);
+  const rings = ringed.length > 1
+    ? `<div class="ai-rings">${ringed.map((p) => `<div class="ai-pool" title="${esc(p.ws.map((w) => `${w.label}  ${Math.round(usedNow(w))}%`).join("\n"))}">${one(p, 68)}<span class="ai-pool-name">${esc(p.name)}</span></div>`).join("")}</div>`
+    : ringed.length ? one(ringed[0], 88) : "";
+  const body = ringed.length ? `<div class="ai-body">${rings}<div class="ai-rows">${bars}</div></div>` : bars;
   return `<div class="ai-card ${q.status}">
     <div class="ai-head">${brandIcon(q.tool, 18)}<b>${esc(q.name)}</b>${q.plan ? `<span class="tag">${esc(q.plan)}</span>` : ""}${st}<span class="sp"></span>${!compact && q.source ? `<span class="q-src">${esc(q.source)}</span>` : ""}</div>
     ${body}
@@ -3271,9 +3402,24 @@ function updateSys() {
 // ---------- music page ----------
 
 let musicKey = "";
+// position now: the reported one plus the time since, at the playback rate (1.25×, 2×…); kept in
+// 0..duration so a clock step back or a rate drift never shows a negative or overlong time
 function mediaPos(m) {
-  const p = m.position + (m.playing && m.at ? (Date.now() - m.at) / 1000 : 0);
-  return m.duration > 0 ? Math.min(m.duration, p) : p;
+  const rate = Number(m.rate) > 0 ? Number(m.rate) : 1;
+  const p = (Number(m.position) || 0) + (m.playing && m.at ? (Math.max(0, Date.now() - m.at) / 1000) * rate : 0);
+  return Math.max(0, m.duration > 0 ? Math.min(m.duration, p) : p);
+}
+// the music page's bar and time, updated in place (also while paused: a seek or a new length)
+function paintMuProgress() {
+  const fill = $("mu-fill");
+  if (!fill || !media || !(media.duration > 0)) return;
+  const pos = mediaPos(media);
+  fill.style.width = `${(pos / media.duration) * 100}%`;
+  const t = mmss(pos);
+  if ($("mu-pos").textContent !== t) $("mu-pos").textContent = t;
+  const d = mmss(media.duration);
+  const dur = $("mu-dur");
+  if (dur && dur.textContent !== d) dur.textContent = d;
 }
 const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
@@ -3292,7 +3438,7 @@ function musicPageHtml() {
       <div class="mu-artist">${esc([m.artist, m.album].filter(Boolean).join(" · "))}</div>
       <div class="mu-app">${esc(m.app || "")}</div>
       ${m.duration > 0 ? `<div class="mu-bar"><i id="mu-fill" style="width:${(pos / m.duration) * 100}%"></i></div>
-        <div class="mu-time mono"><span id="mu-pos">${mmss(pos)}</span><span>${mmss(m.duration)}</span></div>` : ""}
+        <div class="mu-time mono"><span id="mu-pos">${mmss(pos)}</span><span id="mu-dur">${mmss(m.duration)}</span></div>` : ""}
       <div class="mu-ctl">
         <button data-do="media-prev" title="${esc(tr("上一首"))}">${ICON.prev}</button>
         <button class="main" data-do="media-toggle" title="${esc(tr("播放 / 暂停"))}">${m.playing ? ICON.pause : ICON.play}</button>
@@ -3313,9 +3459,7 @@ function ensureMuTimer() {
     if (!muTimer) {
       muTimer = setInterval(() => {
         if (!muWanted() || !$("mu-fill")) { clearInterval(muTimer); muTimer = null; return; }
-        const pos = mediaPos(media);
-        $("mu-fill").style.width = `${(pos / media.duration) * 100}%`;
-        $("mu-pos").textContent = mmss(pos);
+        paintMuProgress();
       }, 1000);
     }
   } else if (muTimer) {
@@ -3399,8 +3543,8 @@ function aiMini(q) {
   const cols = `${named ? "minmax(0, 0.9fr) " : ""}repeat(${kinds.length}, minmax(0, 1fr))`;
   const cell = (w) => {
     if (!w) return `<span class="am-cell none">—</span>`;
-    const pct = Math.max(0, Math.min(100, w.used));
-    return `<span class="am-cell" title="${esc(`${tr("{0}：已用 {1}%，{2}", w.label, Math.round(pct), untilText(w.resetsAt))}`)}"><span class="meter"><i class="${quotaClass(pct)}" style="width:${pct}%"></i></span><span class="q-pct mono">${Math.round(pct)}%</span></span>`;
+    const pct = usedNow(w);
+    return `<span class="am-cell${isReset(w) ? " reset" : ""}" title="${esc(`${tr("{0}：已用 {1}%，{2}", w.label, Math.round(pct), untilText(w.resetsAt))}`)}"><span class="meter"><i class="${quotaClass(pct)}" style="width:${pct}%"></i></span><span class="q-pct mono">${Math.round(pct)}%</span></span>`;
   };
   const top = `${named ? "<span></span>" : ""}${kinds.map((k) => `<span class="am-kind">${esc(k)}</span>`).join("")}`;
   const rows = pools.map((p) => `${named ? `<span class="am-pool" title="${esc(p)}">${esc(p)}</span>` : ""}${kinds.map((k) => cell(ws.find((w) => (w.group || "") === p && kindOf(w) === k))).join("")}`).join("");
@@ -3642,11 +3786,24 @@ function refreshMonitors() {
   invoke("monitors_list").then((m) => { monitorsCache = m || []; if (tab === "settings") renderList(true); }).catch(() => {});
 }
 
-// Hotkey recorder: the next key combination with a modifier becomes the hotkey.
+// Leaves recording mode (page switched, window lost focus, the button is gone).
+function stopHotkeyRec() {
+  if (!hotkeyRec) return;
+  hotkeyRec = false;
+  if (tab === "settings") renderList(true);
+}
+window.addEventListener("blur", stopHotkeyRec);
+
+// Hotkey recorder: the next key combination with a modifier becomes the hotkey. Only while its
+// button is on screen, so keys typed elsewhere (Ctrl+C, Ctrl+F) never become the global hotkey.
 document.addEventListener("keydown", async (e) => {
   if (!hotkeyRec) return;
+  if (tab !== "settings" || document.hidden || !document.querySelector("#list .hk.rec")?.isConnected) {
+    hotkeyRec = false;
+    return;
+  }
   e.preventDefault();
-  e.stopPropagation();
+  e.stopImmediatePropagation();
   if (e.key === "Escape") {
     hotkeyRec = false;
     renderList(true);
@@ -3978,7 +4135,7 @@ const SET_PAGES = {
   <div class="s-sec"><div class="s-title">${tr("额度环")}<span class="s-note">${tr("胶囊和「AI 额度」页里的圆环")}</span></div>
     ${sSelect("ai.ring.mode.claude", tr("Claude 显示"), RING_MODES, "", brandIcon("claude", 16))}
     ${sSelect("ai.ring.mode.codex", tr("Codex 显示"), RING_MODES, "", brandIcon("codex", 16))}
-    ${sSelect("ai.ring.mode.antigravity", tr("Antigravity 显示"), RING_MODES, tr("两组模型（Gemini、Claude / GPT）各有 5 小时和每周额度，环显示用得多的那一组"), brandIcon("antigravity", 16))}
+    ${sSelect("ai.ring.mode.antigravity", tr("Antigravity 显示"), RING_MODES, tr("两组模型（Gemini、Claude / GPT）各有 5 小时和每周额度：胶囊里一个环两圈，外圈 Gemini、内圈 Claude / GPT（选「两圈」时每组显示用得多的那个）；AI 额度页每组一个环"), brandIcon("antigravity", 16))}
     ${sSelect("ai.ring.mode.grok", tr("Grok 显示"), RING_MODES, "", brandIcon("grok", 16))}
     ${sNumber("ai.ring.warn", tr("用到多少变成提醒色"), 1, 99, 1, "%")}
     ${sNumber("ai.ring.crit", tr("用到多少变成警告色"), 1, 100, 1, "%")}
@@ -4242,6 +4399,7 @@ function endDrag(e) {
 }
 $("list").addEventListener("pointerup", endDrag);
 $("list").addEventListener("pointercancel", endDrag);
+$("list").addEventListener("lostpointercapture", (e) => { if (sortDrag && e.pointerId === sortDrag.pid) endDrag(e); });
 
 // Alt+↑ / ↓ on a focused handle moves that row
 $("list").addEventListener("keydown", (e) => {
@@ -4417,6 +4575,21 @@ const releaseList = () => {
 };
 document.addEventListener("pointerup", releaseList);
 document.addEventListener("pointercancel", releaseList);
+// Let go outside the window / focus taken away: no pointerup or mouseleave may ever come, and the
+// held-button, hover and reorder locks would stop the list from refreshing for good.
+window.addEventListener("blur", () => {
+  if (sortDrag) {
+    const { row, box } = sortDrag;
+    row.style.transform = "";
+    row.classList.remove("dragging");
+    box.classList.remove("sorting");
+    sortDrag = null;
+    if (tab === "settings") renderList(true); // the rows back in their saved order
+  }
+  listHover = false;
+  releaseList();
+  document.querySelectorAll(".pressing").forEach((x) => x.classList.remove("pressing"));
+});
 
 function syncIcon(parent, app) {
   const p = app.icon || app.path;
@@ -4651,6 +4824,14 @@ function reconcileConns(list) {
   for (const [k, el] of existingApps) if (!seenApps.has(k) && el.isConnected) el.remove();
 }
 
+// a field the user types into (text-like inputs, textarea, select), not a checkbox / radio / button
+const NON_TYPING = new Set(["checkbox", "radio", "button", "submit", "reset", "range", "color", "file", "image"]);
+function isTypingField(el) {
+  if (!el) return false;
+  if (el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable) return true;
+  return el.tagName === "INPUT" && !NON_TYPING.has((el.type || "text").toLowerCase());
+}
+
 let kbActive = false;
 document.addEventListener("keydown", (e) => {
   if (["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", " "].includes(e.key)) kbActive = true;
@@ -4805,8 +4986,9 @@ function renderListNow(force) {
     list.innerHTML = `<div class="empty">${tr("正在读取连接…")}</div>`;
     return;
   }
-  // don't wipe what the user is typing into an input inside the list
-  if (list.contains(document.activeElement) && ["INPUT", "SELECT"].includes(document.activeElement.tagName)) return;
+  // don't wipe what the user is typing into an input inside the list (a focused checkbox, radio or
+  // button doesn't count: the page would stop refreshing until the focus moved elsewhere)
+  if (list.contains(document.activeElement) && isTypingField(document.activeElement)) return;
   if (tab === "traffic") loadTraffic(false);
   if (tab === "nodes") loadLatency();
   const tKey = tabDataKey();
@@ -4939,13 +5121,31 @@ async function runAction(el) {
     } else if (act === "agent-focus") {
       await invoke("agents_focus", { id: el.dataset.id });
       return;
+    } else if (act === "agent-dismiss") {
+      // a stuck session: gone at once here, the backend sends the new list to both windows
+      const id = el.dataset.id;
+      agents = agents.filter((a) => a.id !== id);
+      renderPill();
+      renderLiveBar();
+      renderList(true);
+      await invoke("agents_dismiss", { id });
+      return;
     } else if (act === "page-ai") {
       switchPage("ai");
       return;
     } else if (act === "fn") {
       el.disabled = true;
-      const msg = await invoke("firstnet_action", { path: el.dataset.path, action: el.dataset.fn, note: null });
-      if (msg) toast(msg);
+      let msg;
+      try {
+        msg = await invoke("firstnet_action", { path: el.dataset.path, action: el.dataset.fn, note: null });
+      } catch (err) {
+        el.disabled = false; // failed: the button can be tried again
+        throw err;
+      }
+      // "warn:" = a rule that cannot take effect yet (firewall off, system proxy without exit control)
+      const warn = /^warn:/.test(msg || "");
+      msg = (msg || "").replace(/^warn:/, "");
+      if (msg) toast(msg, warn);
       fnLoad(true);
       return;
     } else if (act === "fn-toggle") {
@@ -4964,7 +5164,12 @@ async function runAction(el) {
           <li>${tr("加载失败会自动还原成原来的设置")}</li></ul></div>
         <div class="m-actions"><button class="ghost" data-do="menu-close">${tr("取消")}</button><button class="primary" data-do="enable-go">${tr("现在重启并{0}", what === tr("重试") ? tr("重试") : what.replace(tr("启用出口控制"), tr("启用")))}</button></div>`;
       if (el.closest && el.closest("#menu")) {
-        $("menu").innerHTML = html; // already inside a menu: replace it in place
+        // already inside a menu: replace it in place, then keep the taller content inside the panel
+        const menu = $("menu");
+        menu.innerHTML = html;
+        const ph = $("panel").getBoundingClientRect().height;
+        const top = parseFloat(menu.style.top) || 8;
+        if (top + menu.offsetHeight > ph - 8) menu.style.top = Math.max(8, ph - menu.offsetHeight - 8) + "px";
       } else {
         openMenu(el, html);
       }
@@ -5285,8 +5490,13 @@ $("panel").addEventListener("click", (e) => {
     copyText(cp.dataset.copy, inMenuCopy ? null : cp);
     return;
   }
-  if (tab === "notes" && !e.target.closest("[data-do]") && notesClick(e)) return;
-  if (tab === "clip" && !e.target.closest("[data-do]") && clipClick(e)) return;
+  // a click handled by the notes / clipboard page elsewhere than in the open menu closes that menu
+  const pageClick = (tab === "notes" && !e.target.closest("[data-do]") && notesClick(e)) ||
+    (tab === "clip" && !e.target.closest("[data-do]") && clipClick(e));
+  if (pageClick) {
+    if (!e.target.closest("#menu") && !$("menu").hidden) closeMenu();
+    return;
+  }
   const inMenu = e.target.closest("#menu");
   const go = e.target.closest("#list [data-tab]");
   if (go && !e.target.closest("[data-do]")) {
@@ -5609,6 +5819,8 @@ function switchTab(name, zoomFrom = null) {
   }
   const crossing = MANAGER && (tab === "settings") !== (name === "settings");
   if (MANAGER && name === "settings" && tab !== "settings") setBack = tab;
+  hotkeyRec = false;
+  Tilt.leave();
   tab = name;
   island.dataset.tab = name;
   lastTabKey = "";
@@ -5726,8 +5938,12 @@ function applySettings(s) {
   renderTabs();
   if (!editing) fitWindow();
   pillLast = "";
+  // thresholds, colours and ring modes show at once in the AI blocks (overview + AI page)
+  aiVer++;
   renderPill();
   if (tab === "settings") renderList(true);
+  // the music and clipboard pages keep their own change keys: rebuild them for media.* / clip.*
+  else if ((tab === "music" || tab === "clip") && expanded) { renderPanel(); renderList(true); }
   else renderPanel();
   applySize();
   updateViz();
@@ -5798,19 +6014,19 @@ document.addEventListener("keydown", (e) => {
   if (editing) {
     endEdit(false);
     e.preventDefault();
-    e.stopPropagation();
+    e.stopImmediatePropagation();
     return;
   }
   if (!$("menu").hidden) {
     closeMenu();
     e.preventDefault();
-    e.stopPropagation();
+    e.stopImmediatePropagation();
     return;
   }
   if (Sheet.isOpen()) {
     Sheet.close();
     e.preventDefault();
-    e.stopPropagation();
+    e.stopImmediatePropagation();
     return;
   }
   if (tab === "clip" && clipQuery) {
@@ -5862,10 +6078,25 @@ listen("media", (e) => {
   if (document.hidden) { dirtyOnShow = true; return; }
   renderPill();
   if (tab === "home") renderList(true);
-  else if (tab === "music") renderList();
+  else if (tab === "music") { renderList(); paintMuProgress(); }
 });
-invoke("ai_get").then((a) => { aiState = a || []; aiVer++; }).catch(() => {});
-invoke("media_get").then((m) => { media = m || null; ensureMuTimer(); }).catch(() => {});
+// first fetch: draw what is on screen now, not only after the next event
+invoke("ai_get").then((a) => {
+  aiState = a || [];
+  aiVer++;
+  if (document.hidden) { dirtyOnShow = true; return; }
+  renderPill();
+  if (tab === "ai" || tab === "home") renderList(true);
+}).catch(() => {});
+invoke("media_get").then((m) => {
+  media = m || null;
+  ensureMuTimer();
+  updateViz();
+  if (document.hidden) { dirtyOnShow = true; return; }
+  renderPill();
+  if (tab === "home") renderList(true);
+  else if (tab === "music") renderList();
+}).catch(() => {});
 
 listen("island", (e) => {
   if (MANAGER || editing) return;
@@ -6147,6 +6378,21 @@ function abortGrab() {
   fitWindow();
   applySize();
   if (!expanded && !island.classList.contains("panel-gone")) schedulePanelGone();
+  // during the tour the grab took the card away: put it back (same step) and reopen the panel,
+  // or the island stays an empty card-sized box with no way to skip the tour
+  if (tour.on) {
+    renderTour();
+    applySize();
+    if (tour.step >= 1) setTimeout(() => invoke("tour_mode", { on: true, open: true }).catch(() => {}), 450);
+  }
+}
+
+// the click that ends a grab is swallowed; when the release brought none (let go outside the
+// window, capture lost), the flag must not eat the user's next real click
+let suppressTimer = 0;
+function releaseSuppress() {
+  clearTimeout(suppressTimer);
+  suppressTimer = setTimeout(() => { suppressClick = false; }, 50);
 }
 
 // Is the pointer on a scrollbar of the pressed element or one of its scrolling parents?
@@ -6275,6 +6521,7 @@ function releaseFree() {
 }
 
 function release() {
+  releaseSuppress();
   if (fling.free) return releaseFree();
   const s = fling.samples;
   const a = s[0], b = s[s.length - 1];
@@ -6353,6 +6600,7 @@ function endFling() {
   fling.active = false;
   fling.free = false;
   fling.phase = "";
+  suppressClick = false;
   hideDockHint();
   island.classList.remove("grabbed", "free");
   if (dock) {
@@ -6412,8 +6660,11 @@ function showEditPart() {
   updateViz();
 }
 
+let editTimer = 0;
+let editClosing = false; // endEdit still saving / switching the window back: no new edit meanwhile
+
 function startEdit() {
-  if (editing || MANAGER) return;
+  if (editing || editClosing || MANAGER) return;
   hideNotes();
   Sheet.close();
   closeMenu();
@@ -6425,28 +6676,48 @@ function startEdit() {
   document.body.classList.add("editing");
   $("edit").hidden = false;
   fitWindow();
-  setTimeout(showEditPart, 80);
+  clearTimeout(editTimer);
+  editTimer = setTimeout(() => { editTimer = 0; if (editing) showEditPart(); }, 80);
 }
 
 async function endEdit(save) {
-  if (!editing) return;
+  if (!editing || editClosing) return;
+  editClosing = true;
+  clearTimeout(editTimer);
+  editTimer = 0;
   const sizes = editSize;
-  editing = false;
-  editSize = null;
   document.body.classList.remove("editing");
   $("edit").hidden = true;
-  if (save) await setPath("size", sizes);
-  await invoke("layout_edit", { on: false }).catch(() => {});
+  // saved here rather than through setPath, which swallows the error (it would still say "saved")
+  let saveErr = "";
+  if (save) {
+    sput("size", sizes);
+    try {
+      await invoke("settings_set", { patch: { size: sizes } });
+    } catch (err) {
+      save = false;
+      saveErr = String(err);
+    }
+  }
+  try {
+    await invoke("layout_edit", { on: false });
+  } catch { /* ignore */ }
+  editing = false;
+  editSize = null;
+  editClosing = false;
   expanded = false;
   island.classList.remove("expanded");
   island.classList.add("collapsed");
   schedulePanelGone();
   fitted = "";
   fitWindow();
+  // the panel (where toasts show) is closing: say it on the pill instead, success or failure
+  flash.cool.sizesaved = 0;
+  if (save) fireFlash("sizesaved", tr("大小已保存"), "info");
+  else if (saveErr) fireFlash("sizesaved", saveErr, "bad");
   pillLast = "";
   renderPill();
   applySize();
-  if (save) toast(tr("大小已保存"));
 }
 
 // which edges can be dragged depends on the docked edge and anchor along that edge
@@ -6597,7 +6868,7 @@ const ROW_ACTIVATE_SEL = ".app-head, .sp-row, .tile.go, .top-row, .clip-row, .nc
 document.addEventListener("keydown", (e) => {
   if (!expanded || Sheet.isOpen() || hotkeyRec || editing) return;
   const a = document.activeElement;
-  const typing = a && (a.tagName === "INPUT" || a.tagName === "SELECT" || a.tagName === "TEXTAREA");
+  const typing = isTypingField(a);
   if (((e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "f") || (!typing && !e.ctrlKey && !e.altKey && !e.metaKey && e.key === "/")) && $("menu").hidden && !tour.on) {
     if (tab === "conns" || tab === "listen") {
       const s = $("search");
@@ -6669,13 +6940,28 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
   }
 });
-listen("game", (e) => {
-  gameOn = !!e.payload;
+listen("game", (e) => setGame(e.payload));
+function setGame(v) {
+  gameOn = !!v;
   island.classList.toggle("game", gameOn);
   if (nst.on) renderNote(); // privacy: hide / show the text
   if (sget("shape.lineWhenMaximized", false)) { applySize(); pillLast = ""; renderPill(); } // to / from the indicator bar
   reportRect();
   updateViz();
+}
+// the window moved to a monitor of another size (same DPI: no resolution change event)
+// payload: the new monitor's size in physical px { w, h }
+let monRefit = 0;
+listen("monitor-changed", (e) => {
+  if (MANAGER) return;
+  const dpr = window.devicePixelRatio || 1;
+  const p = e.payload || {};
+  monHint = p.w > 0 && p.h > 0 ? { w: Math.round(p.w / dpr), h: Math.round(p.h / dpr) } : null;
+  const refit = () => { fitted = ""; fitWindow(); lastHitKey = ""; applySize(); };
+  refit();
+  // once window.screen has caught up, fit again with its real work area (taskbar)
+  clearTimeout(monRefit);
+  monRefit = setTimeout(refit, 600);
 });
 // cursor resting on the collapsed (click-through) pill: let the window below show through
 listen("peek", (e) => island.classList.toggle("peek", !!e.payload && !expanded));
@@ -6728,6 +7014,8 @@ function onSnapshot(e) {
     return;
   }
   if (!MANAGER && !!snap.maximized !== maximized) setMaximized(snap.maximized);
+  // a lost "game" event (or a WebView2 reload) would leave gameOn wrong for good
+  if (typeof snap.game === "boolean" && snap.game !== gameOn) setGame(snap.game);
   applyMotion();
   if (!MANAGER) checkFlashes(snap);
   renderPill();
@@ -6819,7 +7107,7 @@ function legible(px) {
 function startGlass() {
   const ch = new T.core.Channel();
   ch.onmessage = (msg) => {
-    const card = nst.on || (tour.on && !fling.active);
+    const card = nst.on || (tour.on && !fling.active && !editing);
     if (!glassWanted || gameOn || fling.free || (!expanded && !card && shape().style === "line")) return;
     const t0 = performance.now();
     const ab = msg instanceof ArrayBuffer ? msg : msg?.buffer instanceof ArrayBuffer ? msg.buffer : new Uint8Array(msg).buffer;
@@ -6841,9 +7129,11 @@ function startGlass() {
       glassCanvas.style.setProperty("--gw", `${(w / W * 100).toFixed(4)}vw`);
       glassCanvas.style.setProperty("--gh", `${(h / H * 100).toFixed(4)}vh`);
     }
+    // brightness of the real backdrop first: after the legibility clamp a bright page would read
+    // as dark (and the reverse), turning the tint the wrong way
+    adaptTint(px, w, h, ox, oy, W, H);
     legible(px);
     gctx.putImageData(new ImageData(px, w, h), 0, 0);
-    adaptTint(px, w, h, ox, oy, W, H);
     JSPERF.glass++;
     JSPERF.glassMs += performance.now() - t0;
     if (glassFrames++ === 0) {

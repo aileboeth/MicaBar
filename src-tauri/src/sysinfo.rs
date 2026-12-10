@@ -30,7 +30,8 @@ impl Sampler {
     pub fn sample(&mut self, cpu: bool, mem: bool) -> SysInfo {
         let mut out = SysInfo::default();
         if cpu {
-            if self.last_at.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true) {
+            // Allow >4s game_idle polling cadence + tick jitter without discarding the delta baseline.
+            if self.last_at.map(|t| t.elapsed() > Duration::from_secs(20)).unwrap_or(true) {
                 self.prev = None;
             }
             let (mut idle, mut kernel, mut user) = (

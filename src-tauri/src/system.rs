@@ -1,13 +1,17 @@
 //! Windows integration: start with Windows (scheduled task, elevated, no UAC prompt), the
 //! Windows "animation effects" setting, and install-vs-portable detection.
 
+use std::io::Write;
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::log;
 
 const TASK: &str = "MicaBar";
 const LEGACY_TASKS: [&str; 2] = ["NetIsland Autostart", "MicaBar Autostart"];
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static AUTOSTART_LOCK: Mutex<()> = Mutex::new(());
 
 fn decode_console(bytes: &[u8]) -> String {
     if bytes.is_empty() {
@@ -74,6 +78,11 @@ pub fn autostart_enabled() -> bool {
 /// On: a logon task for the interactive user, highest privileges (the app needs admin), no battery
 /// or 72-hour execution time limits.
 pub fn set_autostart(on: bool) -> Result<(), String> {
+    let _g = AUTOSTART_LOCK.lock().unwrap();
+    set_autostart_locked(on)
+}
+
+fn set_autostart_locked(on: bool) -> Result<(), String> {
     for old in LEGACY_TASKS {
         if schtasks(&["/Query", "/TN", old]).is_ok() {
             let _ = schtasks(&["/Delete", "/TN", old, "/F"]);
@@ -125,8 +134,21 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     for u in xml.encode_utf16() {
         utf16.extend_from_slice(&u.to_le_bytes());
     }
-    let tmp_path = std::env::temp_dir().join(format!("micabar-autostart-{}.xml", std::process::id()));
-    std::fs::write(&tmp_path, &utf16).map_err(|e| e.to_string())?;
+    static XML_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = XML_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = crate::log_path().with_file_name(format!("autostart-{}-{seq}-{}.xml", std::process::id(), crate::now_ms()));
+    if let Some(dir) = tmp_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(&utf16).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
     let tmp_str = tmp_path.display().to_string();
     let res = schtasks(&["/Create", "/TN", TASK, "/XML", &tmp_str, "/F"]);
     let _ = std::fs::remove_file(&tmp_path);
@@ -136,8 +158,11 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 }
 
 /// Keeps the task pointing at the current exe (after an update or a move) and upgrades legacy
-/// 72-hour / battery-restricted tasks.
-pub fn sync_autostart(wanted: bool) {
+/// 72-hour / battery-restricted tasks. Re-reads `general.autostart` under the lock so a delayed
+/// boot sync never overwrites a user toggle made via `settings_set`.
+pub fn sync_autostart(_wanted: bool) {
+    let _g = AUTOSTART_LOCK.lock().unwrap();
+    let wanted = crate::settings::bool_at("general.autostart", false);
     for old in LEGACY_TASKS {
         if schtasks(&["/Query", "/TN", old]).is_ok() {
             let _ = schtasks(&["/Delete", "/TN", old, "/F"]);
@@ -155,12 +180,12 @@ pub fn sync_autostart(wanted: bool) {
         let battery_ok = xml.contains("<disallowstartifonbatteries>false</disallowstartifonbatteries>");
         let limit_ok = xml.contains("<executiontimelimit>pt0s</executiontimelimit>");
         if !exists || !exe_ok || !battery_ok || !limit_ok {
-            if let Err(e) = set_autostart(true) {
+            if let Err(e) = set_autostart_locked(true) {
                 log(format!("autostart: {e}"));
             }
         }
     } else if exists {
-        let _ = set_autostart(false);
+        let _ = set_autostart_locked(false);
     }
 }
 

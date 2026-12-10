@@ -84,6 +84,8 @@ pub enum Target {
     None,
     /// a window (+ the exe to start when that window is gone / hidden)
     Hwnd(isize, Option<String>),
+    /// a packaged/MSIX app's window (+ AUMID fallback when the window closes or hides to tray)
+    HwndOrAumid(isize, String),
     /// a process: its main window
     Pid(u32),
     /// a toast app: activate through the shell
@@ -186,6 +188,10 @@ pub fn push(mut n: Note) {
     seen.app = n.app.clone();
     seen.last = n.at;
     seen.count += 1;
+    // Upgrade sticky "flash" source to "popup"/"toast" so per-app takeover toggles become available
+    if seen.source == "flash" && matches!(n.source.as_str(), "popup" | "toast") {
+        seen.source = n.source.clone();
+    }
     if n.icon.is_some() {
         seen.icon = n.icon.clone();
     }
@@ -275,33 +281,51 @@ pub fn apps() -> Vec<AppSeen> {
 
 /// Removes notes (all of them when `ids` is empty).
 pub fn dismiss(ids: &[u64]) {
-    let mut b = book().lock().unwrap();
-    if ids.is_empty() {
-        b.notes.clear();
-    } else {
-        b.notes.retain(|n| !ids.contains(&n.id));
+    let changed = {
+        let mut b = book().lock().unwrap();
+        let before = b.notes.len();
+        if ids.is_empty() {
+            b.notes.clear();
+        } else {
+            b.notes.retain(|n| !ids.contains(&n.id));
+        }
+        b.notes.len() != before
+    };
+    if changed {
+        emit("notes-sync", json!({ "op": "dismiss", "ids": ids }));
     }
 }
 
 pub fn mark_read(ids: &[u64]) {
-    let mut b = book().lock().unwrap();
-    for n in b.notes.iter_mut().filter(|n| ids.contains(&n.id)) {
-        n.read = true;
+    let mut changed_ids: Vec<u64> = Vec::new();
+    {
+        let mut b = book().lock().unwrap();
+        for n in b.notes.iter_mut().filter(|n| !n.read && (ids.is_empty() || ids.contains(&n.id))) {
+            n.read = true;
+            changed_ids.push(n.id);
+        }
+    }
+    if !changed_ids.is_empty() {
+        emit("notes-sync", json!({ "op": "read", "ids": changed_ids }));
     }
 }
 
 /// Brings the note's app (window) to the front.
 pub fn open(id: u64) -> Result<(), String> {
-    let target = {
+    let (target, was_unread) = {
         let mut b = book().lock().unwrap();
         let n = b
             .notes
             .iter_mut()
             .find(|n| n.id == id)
             .ok_or_else(|| crate::i18n::t("这条通知已经不在了"))?;
+        let unread = !n.read;
         n.read = true;
-        n.target.clone()
+        (n.target.clone(), unread)
     };
+    if was_unread {
+        emit("notes-sync", json!({ "op": "read", "ids": [id] }));
+    }
     focus_target(&target);
     Ok(())
 }
@@ -349,7 +373,9 @@ pub(crate) fn process_alive(pid: u32, create_time: u64) -> bool {
 /// The note's / session's window still exists (a process target: the process still runs).
 pub(crate) fn target_alive(t: &Target) -> bool {
     match t {
-        Target::Hwnd(h, _) => *h != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(*h as _) != 0 },
+        Target::Hwnd(h, _) | Target::HwndOrAumid(h, _) => {
+            *h != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(*h as _) != 0 }
+        }
         Target::Pid(p) => process_create_time(*p).is_some(),
         _ => true,
     }
@@ -387,6 +413,13 @@ pub(crate) fn focus_target(target: &Target) {
                 }
             }
         }
+        Target::HwndOrAumid(h, a) => {
+            if !focus_window(h) {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("shell:AppsFolder\\{a}"))
+                    .spawn();
+            }
+        }
         Target::Pid(pid) => {
             if let Some(h) = main_window(pid) {
                 focus_window(h);
@@ -403,10 +436,18 @@ pub(crate) fn focus_target(target: &Target) {
 
 /// Marks one note read and drops its buttons (an action on it was taken).
 pub fn settle(id: u64) {
-    let mut b = book().lock().unwrap();
-    if let Some(n) = b.notes.iter_mut().find(|n| n.id == id) {
-        n.read = true;
-        n.actions.clear();
+    let changed = {
+        let mut b = book().lock().unwrap();
+        if let Some(n) = b.notes.iter_mut().find(|n| n.id == id) {
+            n.read = true;
+            n.actions.clear();
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        emit("notes-sync", json!({ "op": "settle", "id": id }));
     }
 }
 
@@ -995,6 +1036,11 @@ fn on_activate(hwnd: isize) {
     }
     let key = window_owner_stem(hwnd);
     if !key.is_empty() {
+        if key == "telegram" {
+            // User switched to Telegram and may read messages (dropping unread back to 0);
+            // clear the cached baseline so the next incoming message re-baselines cleanly.
+            *TG_CHATS.lock().unwrap() = None;
+        }
         mark_read_key(&key);
     }
 }
@@ -1013,13 +1059,23 @@ struct TgQueue {
 }
 
 static TG_LAST: Mutex<Option<Instant>> = Mutex::new(None);
-static TG_CHATS: Mutex<Option<HashMap<String, (u32, String)>>> = Mutex::new(None);
+/// Stores `(unread_count, keyed_preview_hash)` — never plaintext message previews.
+static TG_CHATS: Mutex<Option<HashMap<String, (u32, u64)>>> = Mutex::new(None);
 static TG_QUEUE: Mutex<TgQueue> = Mutex::new(TgQueue {
     running: false,
     dirty: false,
     pid: 0,
     path: String::new(),
 });
+
+fn tg_preview_hash(preview: &str) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let mut h = KEY.get_or_init(RandomState::new).build_hasher();
+    h.write(preview.as_bytes());
+    h.finish()
+}
 
 unsafe extern "system" fn show_hook(
     _: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
@@ -1112,15 +1168,11 @@ fn poll_tg_chats(pid: u32, path: &str, trailing: bool) {
         let mut g = TG_CHATS.lock().unwrap();
         let had = g.is_some();
         let prev = g.get_or_insert_with(HashMap::new);
-        if source_only {
-            for val in prev.values_mut() {
-                val.1.clear();
-            }
-        }
         for c in &chats {
+            let ph = tg_preview_hash(&c.preview);
             let before = prev.get(&c.name);
             let up = match before {
-                Some((n, p)) => c.unread > *n || (!source_only && c.unread > 0 && *p != c.preview),
+                Some((n, h)) => c.unread > *n || (c.unread > 0 && *h != ph),
                 None => had && c.unread > 0,
             };
             if up {
@@ -1137,8 +1189,7 @@ fn poll_tg_chats(pid: u32, path: &str, trailing: bool) {
             }
         }
         for c in &chats {
-            let stored_preview = if source_only { String::new() } else { c.preview.clone() };
-            prev.insert(c.name.clone(), (c.unread, stored_preview));
+            prev.insert(c.name.clone(), (c.unread, tg_preview_hash(&c.preview)));
         }
     }
     let target = Target::Hwnd(main.unwrap_or(0), Some(path.to_string()));
@@ -1621,18 +1672,20 @@ fn parse_toast(xml: &str) -> (Vec<String>, Option<String>) {
         }
         rest = &body[end..];
     }
+    // Privacy: ONLY capture explicit `placement="appLogoOverride"` (never hero/inline message photos).
     let mut img = None;
     let mut r = xml;
     while let Some(i) = r.find("<image") {
         r = &r[i..];
         let end = r.find('>').unwrap_or(r.len());
         let tag = &r[..end];
-        if img.is_none() || tag.contains("appLogoOverride") {
+        let is_logo_override = attr(tag, "placement")
+            .map(|p| p.eq_ignore_ascii_case("appLogoOverride"))
+            .unwrap_or(false);
+        if is_logo_override {
             if let Some(src) = attr(tag, "src") {
                 img = Some(src);
-                if tag.contains("appLogoOverride") {
-                    break;
-                }
+                break;
             }
         }
         r = &r[end.min(r.len())..];
@@ -1668,40 +1721,142 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn is_safe_local_drive_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    if p.starts_with("\\\\") || p.contains('\0') {
+        return false;
+    }
+    // Reject traversal components (`..`) or Windows ADS (`foo.png:stream`)
+    if p[2..].contains(':') {
+        return false;
+    }
+    for comp in Path::new(p).components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return false;
+        }
+    }
+    // Reject mapped network drives (DRIVE_REMOTE = 4) and unknown roots before touching the file
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    let root = wide(&format!("{}:\\", b[0] as char));
+    let dtype = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+    dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE
+}
+
+/// Safely reads an image file referenced by a Windows toast XML or registry `IconUri`, ensuring
+/// an elevated MicaBar process can never be coerced into an outbound SMB/NTLM connection, device
+/// open (`\\.\pipe\...`, `CON`), mapped network drive access, or symlink redirect to UNC.
+fn read_safe_local_image(p: &str) -> Option<Vec<u8>> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetDriveTypeW, GetFileSizeEx, GetFileType, GetFinalPathNameByHandleW,
+        FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING,
+    };
+    const SECURITY_ANONYMOUS: u32 = 0;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+
+    if !is_safe_local_drive_path(p) {
+        return None;
+    }
+    let w = wide(p);
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return None;
+    }
+    // Verify it's a real local disk file (never a named pipe, console device, or UNC symlink target)
+    let ok = unsafe {
+        if GetFileType(h) != FILE_TYPE_DISK {
+            false
+        } else {
+            let mut final_buf = vec![0u16; 512];
+            let n = GetFinalPathNameByHandleW(h, final_buf.as_mut_ptr(), final_buf.len() as u32, 0);
+            if n == 0 || (n as usize) >= final_buf.len() {
+                false
+            } else {
+                let fp = String::from_utf16_lossy(&final_buf[..n as usize]);
+                let fp_stripped = fp.strip_prefix(r"\\?\").unwrap_or(&fp);
+                let fb = fp_stripped.as_bytes();
+                if fb.len() >= 3 && fb[0].is_ascii_alphabetic() && fb[1] == b':' && fb[2] == b'\\' {
+                    let root = wide(&format!("{}:\\", fb[0] as char));
+                    let dt = GetDriveTypeW(root.as_ptr());
+                    dt == DRIVE_FIXED || dt == DRIVE_REMOVABLE
+                } else {
+                    false
+                }
+            }
+        }
+    };
+    if !ok {
+        unsafe { CloseHandle(h) };
+        return None;
+    }
+    let mut size: i64 = 0;
+    if unsafe { GetFileSizeEx(h, &mut size) } == 0 || size <= 0 || size > 1_500_000 {
+        unsafe { CloseHandle(h) };
+        return None;
+    }
+    let f = unsafe { std::fs::File::from_raw_handle(h as _) };
+    let mut bytes = Vec::with_capacity(size as usize);
+    if f.take(1_500_001).read_to_end(&mut bytes).is_err() || bytes.is_empty() || bytes.len() > 1_500_000 {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn file_data_url(path: &str) -> Option<String> {
     let raw = unescape(path.trim());
-    let is_file_uri = raw.to_ascii_lowercase().starts_with("file:");
-    let stripped = raw
-        .trim_start_matches("file:///")
-        .trim_start_matches("FILE:///")
-        .trim_start_matches("file://")
-        .trim_start_matches("FILE://");
+    let lower = raw.to_ascii_lowercase();
+    let is_file_uri = lower.starts_with("file:");
+    let stripped = if lower.starts_with("file:///") {
+        &raw[8..]
+    } else if lower.starts_with("file://") {
+        // `file://host/share/...` is a remote UNC/SMB URI — reject immediately unless `file://localhost/`
+        let after = &raw[7..];
+        if let Some(rest) = after.get(..10).filter(|s| s.eq_ignore_ascii_case("localhost/")) {
+            let _ = rest;
+            &after[10..]
+        } else {
+            return None;
+        }
+    } else if lower.starts_with("file:/") {
+        &raw[6..]
+    } else if is_file_uri {
+        return None;
+    } else {
+        raw.as_str()
+    };
     let stripped = stripped.split('?').next().unwrap_or(stripped);
     let decoded = percent_decode(stripped).replace('/', "\\");
     let literal = stripped.replace('/', "\\");
-    let p = if is_file_uri {
-        if Path::new(&decoded).is_file() {
-            decoded
-        } else {
-            literal
-        }
-    } else if Path::new(&literal).is_file() {
-        literal
+    let bytes = if is_file_uri {
+        read_safe_local_image(&decoded).or_else(|| read_safe_local_image(&literal))?
     } else {
-        decoded
+        read_safe_local_image(&literal).or_else(|| read_safe_local_image(&decoded))?
     };
-    let meta = std::fs::metadata(&p).ok()?;
-    if meta.len() == 0 || meta.len() > 1_500_000 {
-        return None;
-    }
-    let bytes = std::fs::read(&p).ok()?;
     let mime = if bytes.starts_with(&[0x89, b'P']) {
         "image/png"
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         "image/jpeg"
     } else if bytes.starts_with(b"GIF") {
         "image/gif"
-    } else if bytes.starts_with(b"RIFF") {
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         "image/webp"
     } else {
         return None;
@@ -1915,7 +2070,9 @@ fn toast_app(aumid: &str) -> ToastApp {
                 }
             }
             if let Ok(i) = k.get_value::<String, _>("IconUri") {
-                icon_url = file_data_url(&i);
+                if let Some(url) = file_data_url(&i) {
+                    icon_url = Some(url);
+                }
             }
             break;
         }
@@ -2003,7 +2160,7 @@ fn toast_note(aumid: &str, xml: &str) -> Option<Note> {
             Target::Hwnd(hwnd, Some(exe_path.clone()))
         }
         Some(exe_path) => match find_window_by_exe(exe_path) {
-            Some(hwnd) => Target::Hwnd(hwnd, None),
+            Some(hwnd) => Target::HwndOrAumid(hwnd, aumid.to_string()),
             None => Target::Aumid(aumid.to_string()),
         },
         None => Target::Aumid(aumid.to_string()),
@@ -2057,11 +2214,12 @@ pub fn set_takeover(aumid: &str, on: bool) -> Result<(), String> {
     let path = format!(r"{NOTIF_SETTINGS}\{aumid}");
     if on {
         let (k, _) = hk.create_subkey(&path).map_err(|e| e.to_string())?;
-        if !bookv.contains_key(aumid) {
-            bookv.insert(aumid.to_string(), k.get_value::<u32, _>("ShowBanner").ok());
-        }
+        let prev = k.get_value::<u32, _>("ShowBanner").ok();
         k.set_value("ShowBanner", &0u32).map_err(|e| e.to_string())?;
-    } else if let Some(prev) = bookv.remove(aumid) {
+        if !bookv.contains_key(aumid) {
+            bookv.insert(aumid.to_string(), prev);
+        }
+    } else if let Some(prev) = bookv.get(aumid).cloned() {
         if let Ok(k) = hk.open_subkey_with_flags(&path, winreg::enums::KEY_ALL_ACCESS) {
             match prev {
                 Some(v) => k.set_value("ShowBanner", &v).map_err(|e| e.to_string())?,
@@ -2070,10 +2228,12 @@ pub fn set_takeover(aumid: &str, on: bool) -> Result<(), String> {
                 }
             }
         }
+        bookv.remove(aumid);
     }
     let json_bytes = serde_json::to_vec(&*bookv).unwrap_or_default();
-    drop(bookv);
+    // Hold `bookv` across atomic_write so concurrent toggles never overwrite newer state with stale snapshots.
     settings::atomic_write(&takeover_file(), &json_bytes).map_err(|e| e.to_string())?;
+    drop(bookv);
     log(format!(
         "notify: windows banner for {aumid} {}",
         if on { "off (taken over)" } else { "restored" }
@@ -2146,40 +2306,63 @@ fn ai_server() {
         }
     });
 
-    std::thread::spawn(|| loop {
-        let want = port();
-        let l = match TcpListener::bind(("127.0.0.1", want)) {
-            Ok(l) => l,
-            Err(e) => {
-                BOUND_PORT.store(0, Ordering::SeqCst);
-                log(format!("notify: AI hook port 127.0.0.1:{want} unavailable: {e}"));
-                while port() == want {
-                    std::thread::sleep(Duration::from_secs(2));
+    std::thread::spawn(|| {
+        let mut last_err_key: Option<(u16, String)> = None;
+        let mut fail_streak: u32 = 0;
+        loop {
+            let want = port();
+            let l = match TcpListener::bind(("127.0.0.1", want)) {
+                Ok(l) => {
+                    last_err_key = None;
+                    fail_streak = 0;
+                    l
                 }
-                continue;
+                Err(e) => {
+                    BOUND_PORT.store(0, Ordering::SeqCst);
+                    let err_s = e.to_string();
+                    let key = (want, err_s.clone());
+                    if last_err_key.as_ref() != Some(&key) {
+                        log(format!("notify: AI hook port 127.0.0.1:{want} unavailable: {err_s}"));
+                        last_err_key = Some(key);
+                    }
+                    fail_streak = fail_streak.saturating_add(1);
+                    let wait_secs = match fail_streak {
+                        1 => 2,
+                        2 => 5,
+                        _ => 15,
+                    };
+                    for _ in 0..wait_secs {
+                        if port() != want {
+                            fail_streak = 0;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    continue;
+                }
+            };
+            BOUND_PORT.store(want, Ordering::SeqCst);
+            log(format!("notify: AI hook endpoint on 127.0.0.1:{want}"));
+            for res in l.incoming() {
+                if port() != want {
+                    break;
+                }
+                let Ok(mut s) = res else { continue };
+                let prev = ACTIVE_HANDLERS.fetch_add(1, Ordering::SeqCst);
+                if prev >= 16 {
+                    ACTIVE_HANDLERS.fetch_sub(1, Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                }
+                std::thread::spawn(move || {
+                    let _slot = HandlerSlotGuard;
+                    handle(s, want);
+                });
             }
-        };
-        BOUND_PORT.store(want, Ordering::SeqCst);
-        log(format!("notify: AI hook endpoint on 127.0.0.1:{want}"));
-        for res in l.incoming() {
-            if port() != want {
-                break;
-            }
-            let Ok(mut s) = res else { continue };
-            let prev = ACTIVE_HANDLERS.fetch_add(1, Ordering::SeqCst);
-            if prev >= 16 {
-                ACTIVE_HANDLERS.fetch_sub(1, Ordering::SeqCst);
-                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-                continue;
-            }
-            std::thread::spawn(move || {
-                let _slot = HandlerSlotGuard;
-                handle(s, want);
-            });
+            BOUND_PORT.store(0, Ordering::SeqCst);
+            drop(l);
+            log(format!("notify: rebinding AI hook endpoint from {want} to {}", port()));
         }
-        BOUND_PORT.store(0, Ordering::SeqCst);
-        drop(l);
-        log(format!("notify: rebinding AI hook endpoint from {want} to {}", port()));
     });
 }
 
@@ -2276,11 +2459,14 @@ fn handle(mut s: TcpStream, port: u16) {
     drop(s);
 
     let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if !settings::bool_at("notify.on", true) {
+    // Keep live-agent hooks running whenever `ai.live` is enabled, even if `notify.on` is off
+    // (`push()` gates actual notification delivery on `notify.on`).
+    if !settings::bool_at("notify.on", true) && !settings::bool_at("ai.live", true) {
         return;
     }
     let owner = match &host.target {
         Target::Hwnd(h, exe) => format!("window {h:#x} {}", exe.as_deref().map(stem_of).unwrap_or_default()),
+        Target::HwndOrAumid(h, a) => format!("window {h:#x} {a}"),
         Target::Pid(p) => format!(
             "pid {p} {}",
             procinfo::image_path(*p).map(|x| stem_of(&x)).unwrap_or_default()
@@ -2295,6 +2481,17 @@ struct HostInfo {
     target: Target,
     tool_exe: Option<String>,
     tool_pid: Option<(u32, u64)>,
+    verified_claude_pid: bool,
+}
+
+fn is_claude_node_process(pid: u32) -> bool {
+    let Some(cmd) = crate::ai::command_line(pid) else { return false };
+    let l = cmd.to_ascii_lowercase();
+    // Exclude IDE extension hosts (which host multiple unrelated extensions/tabs)
+    if l.contains("extensionhost") || l.contains("--type=extensionhost") {
+        return false;
+    }
+    l.contains("claude-code") || l.contains("@anthropic-ai") || l.contains("\\claude\\") || l.contains("/claude/") || l.contains("claude.js")
 }
 
 /// Finds the AI session's terminal / IDE window purely via `process_tree` + `EnumWindows`
@@ -2314,12 +2511,14 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
             target: Target::None,
             tool_exe: None,
             tool_pid: None,
+            verified_claude_pid: false,
         };
     };
     let tree = process_tree();
     let mut tool_exe = None;
     let mut tool_pid = None;
-    let mut node_pid = None;
+    let mut verified_claude_pid = false;
+    let mut claude_node_pid = None;
     let mut chain = Vec::new();
     let mut has_shell = false;
 
@@ -2338,8 +2537,9 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
         if tool_pid.is_none() && (lname.starts_with("claude") || lname.starts_with("codex")) {
             tool_exe = procinfo::image_path(pid);
             tool_pid = process_create_time(pid).map(|ct| (pid, ct));
-        } else if node_pid.is_none() && lname == "node.exe" {
-            node_pid = process_create_time(pid).map(|ct| (pid, ct));
+            verified_claude_pid = lname.starts_with("claude") && tool_pid.is_some();
+        } else if claude_node_pid.is_none() && lname == "node.exe" && is_claude_node_process(pid) {
+            claude_node_pid = process_create_time(pid).map(|ct| (pid, ct));
         }
         chain.push(pid);
         if parent == 0 || parent == pid || chain.contains(&parent) {
@@ -2347,8 +2547,9 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
         }
         pid = parent;
     }
-    if tool_pid.is_none() {
-        tool_pid = node_pid;
+    if tool_pid.is_none() && claude_node_pid.is_some() {
+        tool_pid = claude_node_pid;
+        verified_claude_pid = true;
     }
 
     // 1. Direct ancestor window in process_tree (VS Code, Cursor, Antigravity, Windows Terminal, WezTerm, Alacritty, Mintty, classic cmd/pwsh)
@@ -2359,6 +2560,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
                 target: Target::Hwnd(h, exe),
                 tool_exe,
                 tool_pid,
+                verified_claude_pid,
             };
         }
     }
@@ -2370,6 +2572,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
             target: Target::Hwnd(top, exe),
             tool_exe,
             tool_pid,
+            verified_claude_pid,
         };
     }
 
@@ -2380,6 +2583,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
                 target: Target::Hwnd(top, exe),
                 tool_exe,
                 tool_pid,
+                verified_claude_pid,
             };
         }
     }
@@ -2388,6 +2592,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
         target: Target::None,
         tool_exe,
         tool_pid,
+        verified_claude_pid,
     }
 }
 
@@ -2442,27 +2647,24 @@ fn console_top_window(h: isize, tree: &HashMap<u32, (u32, String)>) -> Option<is
 }
 
 fn find_defterm_window(tree: &HashMap<u32, (u32, String)>) -> Option<(isize, Option<String>)> {
-    const HOSTS: [&str; 7] = [
-        "windowsterminal.exe",
-        "wezterm-gui.exe",
-        "alacritty.exe",
-        "mintty.exe",
-        "antigravity.exe",
-        "cursor.exe",
-        "code.exe",
-    ];
+    // Only match actual DefTerm Windows Terminal instances that host an OpenConsole.exe child;
+    // never blindly grab an unrelated foreground IDE (VS Code / Cursor / Antigravity), which would
+    // falsely suppress notifications or trigger WindowGone exits when that IDE is closed.
+    let wt_with_console = |wt_pid: u32| -> bool {
+        tree.values()
+            .any(|(parent, name)| *parent == wt_pid && name.eq_ignore_ascii_case("openconsole.exe"))
+    };
     let fg = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
     if fg != 0 {
         let fg_pid = window_pid(fg);
         if let Some((_, name)) = tree.get(&fg_pid) {
-            if HOSTS.contains(&name.to_ascii_lowercase().as_str()) {
+            if name.eq_ignore_ascii_case("windowsterminal.exe") && wt_with_console(fg_pid) {
                 return Some((fg, procinfo::image_path(fg_pid)));
             }
         }
     }
-    // Windows Terminal DefTerm hosts OpenConsole.exe under WindowsTerminal.exe
     for (&pid, (_, name)) in tree {
-        if name.eq_ignore_ascii_case("windowsterminal.exe") {
+        if name.eq_ignore_ascii_case("windowsterminal.exe") && wt_with_console(pid) {
             if let Some(h) = main_window(pid) {
                 return Some((h, procinfo::image_path(pid)));
             }
@@ -2474,6 +2676,18 @@ fn find_defterm_window(tree: &HashMap<u32, (u32, String)>) -> Option<(isize, Opt
 static STARTS: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 static DONE_AT: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 const SESSION_MAP_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Records that a Claude session just ended (e.g. via transcript detection in `agents.rs`) so a
+/// 60s delayed `Notification(idle_prompt)` does not emit an unwanted "在等你回复" card.
+pub(crate) fn mark_done(session: &str) {
+    if session.is_empty() {
+        return;
+    }
+    let mut g = DONE_AT.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, t| t.elapsed() < SESSION_MAP_TTL);
+    m.insert(session.to_string(), Instant::now());
+}
 
 fn dur_text(d: Duration) -> String {
     let s = d.as_secs();
@@ -2543,6 +2757,9 @@ fn last_reply(transcript: &str) -> String {
     };
     for line in slice.lines().rev() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("isSidechain") == Some(&Value::Bool(true)) {
+            continue;
+        }
         if v.get("type").and_then(|x| x.as_str()) != Some("assistant") {
             continue;
         }
@@ -2576,6 +2793,7 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
     let project = |cwd: &str| if cwd.is_empty() { app.to_string() } else { project_of(cwd) };
     let source_only = privacy_mode() == "source";
 
+    let notify_on = settings::bool_at("notify.on", true);
     match (tool, event) {
         ("claude", "prompt") => {
             {
@@ -2584,6 +2802,10 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
                 m.retain(|_, t| t.elapsed() < SESSION_MAP_TTL);
                 m.insert(session.clone(), Instant::now());
             }
+            // Clear prior turn's DONE_AT so subsequent turns are not suppressed by an earlier turn
+            if let Some(m) = DONE_AT.lock().unwrap().as_mut() {
+                m.remove(&session);
+            }
             crate::agents::started_with_pid(
                 &session,
                 tool,
@@ -2591,6 +2813,7 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
                 &s("transcript_path"),
                 target,
                 host.tool_pid,
+                host.verified_claude_pid,
             );
         }
         ("claude", "stop") => {
@@ -2602,11 +2825,9 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
                 m.retain(|_, t| t.elapsed() < SESSION_MAP_TTL);
                 m.remove(&session).map(|t| t.elapsed())
             };
-            {
-                let mut g = DONE_AT.lock().unwrap();
-                let m = g.get_or_insert_with(HashMap::new);
-                m.retain(|_, t| t.elapsed() < SESSION_MAP_TTL);
-                m.insert(session.clone(), Instant::now());
+            mark_done(&session);
+            if !notify_on {
+                return;
             }
             let reply = if source_only {
                 String::new()
@@ -2648,10 +2869,10 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
                     let idle = lower.contains("waiting for your input");
                     (!idle, idle)
                 }
-                _ => (false, false),
+                _ => return,
             };
             // "waiting for your input" / idle_prompt means the turn is over: clear any live spinner first,
-            // and skip the note if a Stop hook already announced completion within the last 10 minutes
+            // and skip the note if completion was already detected within the last 10 minutes
             if is_idle {
                 crate::agents::stopped(&session);
                 let recent = {
@@ -2684,7 +2905,11 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
                     &s("transcript_path"),
                     target.clone(),
                     host.tool_pid,
+                    host.verified_claude_pid,
                 );
+            }
+            if !notify_on {
+                return;
             }
             let body = if let Some(rest) = &tool_name {
                 crate::tr!("需要你批准：使用 {0}", rest)
@@ -2783,11 +3008,21 @@ fn hook_url(tool: &str, event: &str) -> String {
     format!("http://127.0.0.1:{}/n/{tool}/{event}?t={}", port(), token())
 }
 
+/// Events recognized when repairing existing hooks (keeps manually-added Stop hooks working).
 const CLAUDE_EVENTS: [(&str, &str); 3] = [
     ("UserPromptSubmit", "prompt"),
     ("Stop", "stop"),
     ("Notification", "notify"),
 ];
+
+/// Events installed by `set_hook("claude", true)` — intentionally omits `Stop` (turn completion is
+/// tracked via Claude's JSONL transcript in `agents.rs` with zero unwanted completion popups).
+const CLAUDE_INSTALL_EVENTS: [(&str, &str); 2] = [
+    ("UserPromptSubmit", "prompt"),
+    ("Notification", "notify"),
+];
+
+static HOOK_EDIT_LOCK: Mutex<()> = Mutex::new(());
 
 fn is_ours(cmd: &str, tool: &str) -> bool {
     cmd.contains("127.0.0.1:") && cmd.contains(&format!("/n/{tool}/"))
@@ -2822,12 +3057,19 @@ fn upgrade_claude_cmd_with(orig: &str, event_key: &str, cur_port: u16, cur_tok: 
             .or_else(|| claude_event_seg(event_key));
         if let Some(seg) = seg {
             let want_url = format!("http://127.0.0.1:{cur_port}/n/claude/{seg}?t={cur_tok}");
-            let quoted = u_start > 0 && next.as_bytes()[u_start - 1] == b'"'
+            let double_quoted = u_start > 0
+                && next.as_bytes()[u_start - 1] == b'"'
                 && next.as_bytes().get(u_start + u_len) == Some(&b'"');
-            if quoted {
+            let single_quoted = u_start > 0
+                && next.as_bytes()[u_start - 1] == b'\''
+                && next.as_bytes().get(u_start + u_len) == Some(&b'\'');
+            if double_quoted {
                 if old_url != want_url {
                     next.replace_range(u_start..u_start + u_len, &want_url);
                 }
+            } else if single_quoted {
+                // Replace surrounding single quotes with double quotes (avoid producing '"http://..."')
+                next.replace_range(u_start - 1..=u_start + u_len, &format!("\"{want_url}\""));
             } else {
                 next.replace_range(u_start..u_start + u_len, &format!("\"{want_url}\""));
             }
@@ -2913,6 +3155,7 @@ fn repair_codex_hook() {
 
 /// Refreshes already-installed Claude Code / Codex hook endpoints when `notify.port` changes.
 pub fn sync_hook_endpoints() {
+    let _g = HOOK_EDIT_LOCK.lock().unwrap();
     repair_claude_hooks();
     repair_codex_hook();
 }
@@ -3071,6 +3314,7 @@ fn backup_once(p: &Path) {
 
 /// Adds or removes MicaBar's hooks in the tool's own config (backed up once before the first change).
 pub fn set_hook(tool: &str, on: bool) -> Result<String, String> {
+    let _g = HOOK_EDIT_LOCK.lock().unwrap();
     match tool {
         "claude" => {
             let p = claude_settings();
@@ -3119,7 +3363,7 @@ pub fn set_hook(tool: &str, on: bool) -> Result<String, String> {
                 }
             }
             if on {
-                for (ev, name) in CLAUDE_EVENTS {
+                for (ev, name) in CLAUDE_INSTALL_EVENTS {
                     let mut kept = v["hooks"]
                         .get(ev)
                         .and_then(|a| a.as_array())

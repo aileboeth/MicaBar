@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 #[derive(Clone, Debug)]
@@ -171,26 +171,45 @@ fn stem(exe: &str) -> String {
         .unwrap_or_else(|| exe.to_string())
 }
 
+fn process_create_time(pid: u32) -> Option<u64> {
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+        CloseHandle(h);
+        ok.then_some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+    }
+}
+
 #[derive(Default)]
 pub struct ProcCache {
-    by_pid: HashMap<u32, ProcInfo>,
+    by_pid: HashMap<u32, (ProcInfo, Option<u64>)>,
     desc_by_path: HashMap<String, Option<String>>,
     owner_by_dir: HashMap<String, Option<(String, Option<String>)>>,
 }
 
 impl ProcCache {
-    /// Refreshes the cache from a process list; entries whose (pid, exe) changed are re-queried.
+    /// Refreshes the cache from a process list; entries whose `(pid, exe, creation_time)` changed
+    /// (including same-exe PID reuse from a different install path) are re-queried.
     pub fn refresh(&mut self, procs: &[(u32, String)]) {
         let mut next = HashMap::with_capacity(procs.len());
         for (pid, exe) in procs {
-            if let Some(old) = self.by_pid.remove(pid) {
-                if &old.exe == exe {
-                    next.insert(*pid, old);
+            if let Some((old, old_ct)) = self.by_pid.remove(pid) {
+                if &old.exe == exe && process_create_time(*pid) == old_ct {
+                    next.insert(*pid, (old, old_ct));
                     continue;
                 }
             }
+            let ct = process_create_time(*pid);
             let info = self.build(*pid, exe);
-            next.insert(*pid, info);
+            next.insert(*pid, (info, ct));
         }
         self.by_pid = next;
     }
@@ -200,15 +219,16 @@ impl ProcCache {
     pub fn refresh_active(&mut self, procs: &[(u32, String)], needed_pids: &std::collections::HashSet<u32>) {
         let mut next = HashMap::with_capacity(needed_pids.len().max(32));
         for (pid, exe) in procs {
-            if let Some(old) = self.by_pid.remove(pid) {
-                if &old.exe == exe {
-                    next.insert(*pid, old);
+            if let Some((old, old_ct)) = self.by_pid.remove(pid) {
+                if &old.exe == exe && process_create_time(*pid) == old_ct {
+                    next.insert(*pid, (old, old_ct));
                     continue;
                 }
             }
             if needed_pids.contains(pid) {
+                let ct = process_create_time(*pid);
                 let info = self.build(*pid, exe);
-                next.insert(*pid, info);
+                next.insert(*pid, (info, ct));
             }
         }
         self.by_pid = next;
@@ -269,6 +289,6 @@ impl ProcCache {
     }
 
     pub fn get(&self, pid: u32) -> Option<&ProcInfo> {
-        self.by_pid.get(&pid)
+        self.by_pid.get(&pid).map(|(info, _)| info)
     }
 }

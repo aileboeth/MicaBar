@@ -39,9 +39,9 @@ type FileStamp = Option<(PathBuf, Option<SystemTime>)>;
 
 struct GeoInner {
     country: Option<(Reader<Vec<u8>>, CountrySchema)>,
-    country_stamp: FileStamp,
+    obs_country_stamp: FileStamp,
     asn: Option<Reader<Vec<u8>>>,
-    asn_stamp: FileStamp,
+    obs_asn_stamp: FileStamp,
     source: Option<String>,
 }
 
@@ -214,20 +214,20 @@ fn country_code(r: &Reader<Vec<u8>>, schema: CountrySchema, ip: IpAddr) -> Optio
 
 impl Geo {
     fn load_inner() -> GeoInner {
+        let obs_country_stamp = find_file(COUNTRY_NAMES);
+        let obs_asn_stamp = find_file(ASN_NAMES);
         let country = open(COUNTRY_NAMES);
         let asn = open(ASN_NAMES);
         let source = country
             .as_ref()
             .map(|(_, p, _)| p.display().to_string())
             .or_else(|| asn.as_ref().map(|(_, p, _)| p.display().to_string()));
-        let country_stamp = country.as_ref().map(|(_, p, m)| (p.clone(), *m));
-        let asn_stamp = asn.as_ref().map(|(_, p, m)| (p.clone(), *m));
         let country = country.map(|(r, _, _)| {
             let schema = detect_schema(&r);
             (r, schema)
         });
         let asn = asn.map(|(r, _, _)| r);
-        GeoInner { country, country_stamp, asn, asn_stamp, source }
+        GeoInner { country, obs_country_stamp, asn, obs_asn_stamp, source }
     }
 
     pub fn load() -> Geo {
@@ -236,7 +236,7 @@ impl Geo {
         Geo {
             inner: RwLock::new(inner),
             cache: Mutex::new(HashMap::new()),
-            last_check_ms: AtomicU64::new(crate::now_ms()),
+            last_check_ms: AtomicU64::new(crate::window_ctl::mono_ms()),
             source,
         }
     }
@@ -249,9 +249,9 @@ impl Geo {
             .or_else(|| self.source.clone())
     }
 
-    /// Checks (at most every 10s) whether MMDB files appeared or were updated on disk.
+    /// Checks (at most every 10s, monotonic clock) whether MMDB files appeared or were updated on disk.
     pub fn reload_if_needed(&self) {
-        let now = crate::now_ms();
+        let now = crate::window_ctl::mono_ms();
         let prev = self.last_check_ms.load(Ordering::Relaxed);
         if now.saturating_sub(prev) < 10_000 {
             return;
@@ -267,13 +267,19 @@ impl Geo {
         let next_a = find_file(ASN_NAMES);
         let changed = {
             let Ok(g) = self.inner.read() else { return };
-            g.country_stamp != next_c || g.asn_stamp != next_a
+            g.obs_country_stamp != next_c || g.obs_asn_stamp != next_a
         };
         if !changed {
             return;
         }
         let fresh = Self::load_inner();
         if fresh.source.is_none() {
+            // Keep existing loaded readers while recording the observed stamps so a corrupt
+            // higher-priority MMDB doesn't trigger an infinite 10s reload + cache-wipe loop.
+            if let Ok(mut g) = self.inner.write() {
+                g.obs_country_stamp = next_c;
+                g.obs_asn_stamp = next_a;
+            }
             return;
         }
         if let Ok(mut g) = self.inner.write() {

@@ -3,7 +3,7 @@
 //! sent only to that tool's own service (Antigravity: to its local language server); nothing is
 //! stored, logged or refreshed — an expired sign-in is reported, the tool renews it itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -88,19 +88,25 @@ fn client(proxy_port: Option<u16>) -> Result<reqwest::Client, String> {
 }
 
 /// Cached local no-proxy client for Antigravity's self-signed loopback language server.
-fn local_client() -> Result<reqwest::Client, String> {
-    static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(c) = LOCAL.get() {
+fn local_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
+    static LOCAL_STD: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL_FAST: OnceLock<reqwest::Client> = OnceLock::new();
+    let slot = if timeout_ms <= 2000 { &LOCAL_FAST } else { &LOCAL_STD };
+    if let Some(c) = slot.get() {
         return Ok(c.clone());
     }
     let built = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .no_proxy()
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_millis(timeout_ms))
         .build()
         .map_err(|e| e.to_string())?;
-    let _ = LOCAL.set(built.clone());
+    let _ = slot.set(built.clone());
     Ok(built)
+}
+
+fn strip_bom(s: &str) -> &str {
+    s.trim_start_matches('\u{feff}')
 }
 
 /// Converts epoch ms to wall-clock `(hour, minute, second)` in the system's local timezone.
@@ -144,7 +150,7 @@ fn fmt_local_hm(epoch_ms: u64) -> String {
     format!("{h:02}:{m:02}")
 }
 
-fn iso_ms(s: &str) -> Option<u64> {
+pub(crate) fn iso_ms(s: &str) -> Option<u64> {
     // "2026-11-19T12:20:00.253518+00:00" / "+0800" / "...Z" -> epoch ms (UTC; offset honoured)
     let s = s.trim();
     if s.len() < 19 {
@@ -169,7 +175,20 @@ fn iso_ms(s: &str) -> Option<u64> {
     let days = era * 146097 + doe - 719468;
     let mut secs = days * 86400 + h * 3600 + mi * 60 + se;
     let rest = &s[19..];
-    let tz = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit()).trim();
+    let mut frac_ms: u64 = 0;
+    let tz = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            frac_ms = match digits.len() {
+                1 => digits.parse::<u64>().unwrap_or(0) * 100,
+                2 => digits.parse::<u64>().unwrap_or(0) * 10,
+                _ => digits[..3].parse::<u64>().unwrap_or(0),
+            };
+        }
+        after_dot.trim_start_matches(|c: char| c.is_ascii_digit()).trim()
+    } else {
+        rest.trim()
+    };
     if let Some(sign) = tz.chars().next().filter(|c| *c == '+' || *c == '-') {
         let digits = &tz[1..];
         let oh = digits.get(0..2).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
@@ -181,7 +200,7 @@ fn iso_ms(s: &str) -> Option<u64> {
         let off = oh * 3600 + om * 60;
         secs += if sign == '+' { -off } else { off };
     }
-    (secs > 0).then_some(secs as u64 * 1000)
+    (secs > 0).then_some((secs as u64).saturating_mul(1000).saturating_add(frac_ms))
 }
 
 /// epoch seconds / ms number or ISO string -> epoch ms
@@ -215,6 +234,8 @@ fn window_label(secs: f64) -> String {
         crate::i18n::t("每月").into()
     } else if h >= 24.0 {
         crate::tr!("{0} 天", (h / 24.0).round())
+    } else if h < 1.0 {
+        crate::tr!("{0} 分钟", (secs / 60.0).round().max(1.0))
     } else {
         crate::tr!("{0} 小时", h.round())
     }
@@ -248,7 +269,10 @@ fn http_err(tool: &str, status: reqwest::StatusCode, body: &str, retry: Option<u
         return format!("429:{}", retry.unwrap_or(0));
     }
     match status.as_u16() {
-        401 | 403 => crate::tr!("{0} 的登录已失效，打开 {1} 用一下就会自动续期", tool, tool),
+        401 | 403 => format!(
+            "soon:{}",
+            crate::tr!("{0} 的登录已失效，打开 {1} 用一下就会自动续期", tool, tool)
+        ),
         _ => crate::tr!("{0} 返回 {1}：{2}", tool, status.as_u16(), body.chars().take(80).collect::<String>()),
     }
 }
@@ -267,7 +291,7 @@ async fn claude(proxy: Option<u16>) -> Result<Quota, String> {
         .unwrap_or_else(|| home().join(".claude"));
     let text = std::fs::read_to_string(dir.join(".credentials.json"))
         .map_err(|_| format!("absent:{}", crate::i18n::t("没找到 Claude Code 的登录（~/.claude/.credentials.json）")))?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(strip_bom(&text)).map_err(|e| e.to_string())?;
     let o = v
         .get("claudeAiOauth")
         .ok_or_else(|| format!("absent:{}", crate::i18n::t("Claude Code 没有用订阅账号登录")))?;
@@ -284,8 +308,9 @@ async fn claude(proxy: Option<u16>) -> Result<Quota, String> {
         c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
     });
     let c = client(proxy)?;
+    let prev_sent = last_sent().lock().unwrap().get("claude").copied();
     mark_sent("claude");
-    let r = c
+    let r = match c
         .get("https://api.anthropic.com/api/oauth/usage")
         .bearer_auth(token)
         .header("anthropic-beta", "oauth-2025-04-20")
@@ -293,7 +318,25 @@ async fn claude(proxy: Option<u16>) -> Result<Quota, String> {
         .header("User-Agent", "MicaBar")
         .send()
         .await
-        .map_err(|e| format!("soon:{}", crate::tr!("连不上 Anthropic：{0}", err_chain(&e))))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // Only revert `last_sent` if TCP/proxy connect failed before an HTTP request was dispatched;
+            // timeouts or read errors after dispatch keep the strict 10-minute floor.
+            if e.is_connect() {
+                let mut g = last_sent().lock().unwrap();
+                match prev_sent {
+                    Some(ts) => {
+                        g.insert("claude".to_string(), ts);
+                    }
+                    None => {
+                        g.remove("claude");
+                    }
+                }
+            }
+            return Err(format!("soon:{}", crate::tr!("连不上 Anthropic：{0}", err_chain(&e))));
+        }
+    };
     let status = r.status();
     let retry = retry_after(&r);
     let body = r.text().await.unwrap_or_default();
@@ -432,6 +475,7 @@ fn codex_from_sessions_sync() -> Option<(Vec<Window>, u64)> {
             let ws: Vec<Window> = ["primary", "secondary"]
                 .iter()
                 .filter_map(|k| rl.get(*k).and_then(|w| codex_window(w, at)))
+                .filter(|w| w.resets_at.map(|r| r > now).unwrap_or(true))
                 .collect();
             if !ws.is_empty() && ws.iter().any(|w| w.resets_at.map(|r| r > now).unwrap_or(false)) {
                 return Some((ws, at));
@@ -510,7 +554,7 @@ async fn codex(proxy: Option<u16>) -> Result<Quota, String> {
     let home_dir = codex_home();
     let auth = std::fs::read_to_string(home_dir.join("auth.json"))
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        .and_then(|t| serde_json::from_str::<Value>(strip_bom(&t)).ok());
     let tokens = auth.as_ref().and_then(|a| a.get("tokens")).filter(|t| {
         t.get("access_token")
             .and_then(|x| x.as_str())
@@ -519,7 +563,20 @@ async fn codex(proxy: Option<u16>) -> Result<Quota, String> {
     });
     if let Some(t) = tokens {
         let token = t.get("access_token").and_then(|x| x.as_str()).unwrap_or_default();
-        let c = client(proxy)?;
+        let c = match client(proxy) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some((windows, at)) = codex_from_sessions().await {
+                    return Ok(Quota {
+                        windows,
+                        source: Some(crate::tr!("最近一次 Codex 会话（{0}）", fmt_local_hms(at))),
+                        at,
+                        ..Default::default()
+                    });
+                }
+                return Err(err);
+            }
+        };
         let mut req = c
             .get("https://chatgpt.com/backend-api/wham/usage")
             .bearer_auth(token)
@@ -542,6 +599,22 @@ async fn codex(proxy: Option<u16>) -> Result<Quota, String> {
                         .iter()
                         .filter_map(|k| rl.get(*k).and_then(|w| codex_window(w, now)))
                         .collect();
+                    if windows.is_empty() {
+                        if let Some((windows, at)) = codex_from_sessions().await {
+                            return Ok(Quota {
+                                windows,
+                                source: Some(crate::tr!("最近一次 Codex 会话（{0}）", fmt_local_hms(at))),
+                                at,
+                                ..Default::default()
+                            });
+                        }
+                        return Err(crate::tr!(
+                            "{0} 返回 {1}：{2}",
+                            "Codex",
+                            status.as_u16(),
+                            body.chars().take(80).collect::<String>()
+                        ));
+                    }
                     let plan = u.get("plan_type").and_then(|p| p.as_str()).map(|p| p.to_string());
                     return Ok(Quota {
                         plan,
@@ -556,6 +629,7 @@ async fn codex(proxy: Option<u16>) -> Result<Quota, String> {
                         return Ok(Quota {
                             windows,
                             source: Some(crate::tr!("最近一次 Codex 会话（{0}）", fmt_local_hms(at))),
+                            at,
                             ..Default::default()
                         });
                     }
@@ -567,6 +641,7 @@ async fn codex(proxy: Option<u16>) -> Result<Quota, String> {
                     return Ok(Quota {
                         windows,
                         source: Some(crate::tr!("最近一次 Codex 会话（{0}）", fmt_local_hms(at))),
+                        at,
                         ..Default::default()
                     });
                 }
@@ -578,6 +653,7 @@ async fn codex(proxy: Option<u16>) -> Result<Quota, String> {
         return Ok(Quota {
             windows,
             source: Some(crate::tr!("最近一次 Codex 会话（{0}）", fmt_local_hms(at))),
+            at,
             ..Default::default()
         });
     }
@@ -595,7 +671,7 @@ async fn codex(proxy: Option<u16>) -> Result<Quota, String> {
 
 // ---------- Antigravity ----------
 
-fn command_line(pid: u32) -> Option<String> {
+pub(crate) fn command_line(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     #[repr(C)]
@@ -680,8 +756,16 @@ fn ag_windows(v: &Value, out: &mut Vec<Window>) {
             let label = m.get("label").or_else(|| m.get("displayName")).and_then(|x| x.as_str());
             let q = m.get("quotaInfo").or_else(|| m.get("remaining"));
             if let (Some(label), Some(q)) = (label, q) {
-                if let Some(rem) = q.get("remainingFraction").and_then(|x| x.as_f64()) {
-                    let reset = q.get("resetTime").or_else(|| m.get("resetTime")).and_then(time_ms);
+                let reset = q.get("resetTime").or_else(|| m.get("resetTime")).and_then(time_ms);
+                // Proto3 protojson omits scalar float 0.0 when a model/bucket is exhausted;
+                // only treat missing `remainingFraction` as 0.0 when resetTime or an explicit
+                // exhausted flag confirms an active exhausted quota (never empty `quotaInfo: {}`).
+                let rem = q.get("remainingFraction").and_then(|x| x.as_f64()).or_else(|| {
+                    let exhausted = q.get("exhausted").and_then(|x| x.as_bool()).unwrap_or(false)
+                        || q.get("isExhausted").and_then(|x| x.as_bool()).unwrap_or(false);
+                    (reset.is_some() || exhausted).then_some(0.0)
+                });
+                if let Some(rem) = rem {
                     if !out.iter().any(|w| w.label == label) {
                         out.push(Window {
                             label: label.to_string(),
@@ -723,7 +807,16 @@ fn ag_summary(v: &Value) -> Vec<Window> {
         // 5-hour first, then weekly
         buckets.sort_by_key(|b| if b.get("window").and_then(|w| w.as_str()) == Some("5h") { 0 } else { 1 });
         for b in buckets {
-            let Some(rem) = b.get("remainingFraction").and_then(|x| x.as_f64()) else { continue };
+            let reset = b.get("resetTime").and_then(time_ms);
+            // Proto3 protojson omits scalar float 0.0 when exhausted; keep exhausted buckets as 100% used
+            // whenever resetTime or an exhausted flag is present instead of silently dropping them.
+            let Some(rem) = b.get("remainingFraction").and_then(|x| x.as_f64()).or_else(|| {
+                let exhausted = b.get("exhausted").and_then(|x| x.as_bool()).unwrap_or(false)
+                    || b.get("isExhausted").and_then(|x| x.as_bool()).unwrap_or(false);
+                (reset.is_some() || exhausted).then_some(0.0)
+            }) else {
+                continue;
+            };
             let kind = match b.get("window").and_then(|w| w.as_str()) {
                 Some("5h") => crate::i18n::t("5 小时"),
                 Some("weekly") => crate::i18n::t("每周"),
@@ -737,7 +830,7 @@ fn ag_summary(v: &Value) -> Vec<Window> {
             out.push(Window {
                 label: format!("{short} · {kind}"),
                 used: ((1.0 - rem) * 100.0).clamp(0.0, 100.0),
-                resets_at: b.get("resetTime").and_then(time_ms),
+                resets_at: reset,
                 group: Some(short.clone()),
             });
         }
@@ -759,7 +852,8 @@ fn ag_discovery(running: &[u32]) -> Option<(u32, String, Vec<(&'static str, u16)
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
     files.into_iter().find_map(|(_, p)| {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+        let raw = std::fs::read_to_string(p).ok()?;
+        let v: Value = serde_json::from_str(strip_bom(&raw)).ok()?;
         let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
         if !running.contains(&pid) {
             return None;
@@ -794,8 +888,7 @@ fn ag_extract_plan(v: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn antigravity() -> Result<Quota, String> {
-    static AG_PLAN: OnceLock<Mutex<Option<(u32, u64, String)>>> = OnceLock::new();
+fn discover_antigravity_sync() -> Result<(u32, String, Vec<(&'static str, u16, bool)>), String> {
     // Filter language_server* processes to genuine Antigravity / Gemini binaries (never Windsurf/Codeium)
     let mut ag_procs: Vec<(u32, Option<String>)> = Vec::new();
     for (p, n) in crate::procinfo::list_processes() {
@@ -816,7 +909,11 @@ async fn antigravity() -> Result<Quota, String> {
         || home().join(".gemini").join("antigravity").exists();
     // the hub's discovery file first; older versions: a workspace server with --csrf_token
     let (pid, csrf, mut endpoints) = match ag_discovery(&running_pids) {
-        Some(found) => found,
+        Some((pid, csrf, eps)) => (
+            pid,
+            csrf,
+            eps.into_iter().map(|(s, p)| (s, p, true)).collect::<Vec<_>>(),
+        ),
         None => {
             let server = ag_procs.iter().find_map(|(p, cmd)| {
                 let csrf = arg_value(cmd.as_deref()?, "--csrf_token")?;
@@ -832,25 +929,39 @@ async fn antigravity() -> Result<Quota, String> {
             (pid, csrf, Vec::new())
         }
     };
-    // any other port the server listens on, after the announced ones
+    // any other port the server listens on, after the announced ones (bounded so unresponsive ports can't stall ai_loop)
+    let mut extra_ports = 0usize;
     for s in crate::conn::snapshot() {
+        if extra_ports >= 6 {
+            break;
+        }
         if s.pid == pid
             && s.local_port >= 1
             && (s.remote.is_none() || s.state == "LISTEN")
             && matches!(s.proto, crate::conn::Proto::Tcp)
-            && !endpoints.iter().any(|&(_, p)| p == s.local_port)
+            && !endpoints.iter().any(|&(_, p, _)| p == s.local_port)
         {
-            endpoints.push(("https", s.local_port));
-            endpoints.push(("http", s.local_port));
+            endpoints.push(("https", s.local_port, false));
+            endpoints.push(("http", s.local_port, false));
+            extra_ports += 1;
         }
     }
-    let c = local_client()?;
-    let locale = crate::i18n::lang();
+    Ok((pid, csrf, endpoints))
+}
+
+async fn antigravity() -> Result<Quota, String> {
+    static AG_PLAN: OnceLock<Mutex<Option<(u32, u64, String)>>> = OnceLock::new();
+    let (pid, csrf, endpoints) = tokio::task::spawn_blocking(discover_antigravity_sync)
+        .await
+        .map_err(|e| format!("soon:{e}"))??;
+    let c_std = local_client(6000)?;
+    let c_fast = local_client(1500)?;
+    // Keep metadata.locale fixed to "en" so English group-name normalization in ag_summary stays stable.
     let body = serde_json::json!({
         "metadata": {
             "ideName": "antigravity",
             "extensionName": "antigravity",
-            "locale": locale,
+            "locale": "en",
         }
     });
     if !endpoints.is_empty() {
@@ -865,7 +976,8 @@ async fn antigravity() -> Result<Quota, String> {
         .filter(|(p, at, _)| *p == pid && now.saturating_sub(*at) < 3_600_000)
         .map(|(_, _, plan)| plan);
     let mut last_err = crate::i18n::t("语言服务器没有响应");
-    for (scheme, port) in endpoints {
+    for (scheme, port, announced) in endpoints {
+        let c = if announced { &c_std } else { &c_fast };
         for method in ["RetrieveUserQuotaSummary", "GetUserStatus"] {
             let url = format!("{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}");
             let r = c
@@ -920,7 +1032,7 @@ async fn antigravity() -> Result<Quota, String> {
             });
         }
     }
-    Err(last_err)
+    Err(format!("soon:{last_err}"))
 }
 
 // ---------- Grok ----------
@@ -943,7 +1055,7 @@ async fn grok(proxy: Option<u16>) -> Result<Quota, String> {
         .unwrap_or_else(|| home().join(".grok"));
     let text = std::fs::read_to_string(dir.join("auth.json"))
         .map_err(|_| format!("absent:{}", crate::i18n::t("没找到 Grok 的登录（需要先用 grok CLI 登录一次）")))?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(strip_bom(&text)).map_err(|e| e.to_string())?;
     // one entry per sign-in scope; take the first with a non-empty bearer key that hasn't expired
     let now = crate::now_ms();
     let mut entries: Vec<&Value> = match &v {
@@ -1087,17 +1199,77 @@ pub fn floor_ms(tool: &str, manual: bool) -> u64 {
     }
 }
 
+/// Tools whose last attempt failed specifically with `NO_PROXY` (cleared once proxy port appears).
+fn no_proxy_tools() -> &'static Mutex<HashSet<String>> {
+    static NP: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    NP.get_or_init(Default::default)
+}
+
+/// Clears the 60s `retry_at` lockout for tools that failed due to `NO_PROXY` during boot once a
+/// local proxy port becomes available.
+pub fn clear_no_proxy_retry() {
+    let tools: Vec<String> = {
+        let mut g = no_proxy_tools().lock().unwrap();
+        g.drain().collect()
+    };
+    if !tools.is_empty() {
+        let mut r = retry_at().lock().unwrap();
+        for t in tools {
+            r.remove(&t);
+        }
+    }
+}
+
 /// When `tool` may be asked next (epoch ms; 0 = now).
 pub fn next_at(tool: &str, every_ms: u64, manual: bool) -> u64 {
-    let backoff_until = backoff().lock().unwrap().get(tool).map(|b| b.1).unwrap_or(0);
-    let last = last_sent().lock().unwrap().get(tool).copied();
+    let now = crate::now_ms();
+    // Guard against backward wall-clock jumps leaving future timestamps persisted in ai-cache.json.
+    let backoff_until = {
+        let mut bm = backoff().lock().unwrap();
+        if let Some(entry) = bm.get_mut(tool) {
+            if entry.1 > now.saturating_add(3_600_000) {
+                entry.1 = now.saturating_add(3_600_000);
+            }
+            entry.1
+        } else {
+            0
+        }
+    };
+    let last = {
+        let mut lm = last_sent().lock().unwrap();
+        if let Some(l) = lm.get_mut(tool) {
+            if *l > now {
+                *l = now;
+            }
+            Some(*l)
+        } else {
+            None
+        }
+    };
     let floor_until = last.map(|l| l.saturating_add(floor_ms(tool, manual))).unwrap_or(0);
-    if let Some(r) = retry_at().lock().unwrap().get(tool).copied() {
+    if let Some(mut r) = retry_at().lock().unwrap().get(tool).copied() {
+        if r > now.saturating_add(600_000) {
+            r = now;
+        }
         let retry_until = if manual { 0 } else { r };
         return floor_until.max(backoff_until).max(retry_until);
     }
+    // If a non-zero cached window just passed its reset time since last fetch, allow refreshing at
+    // `floor_until` (still strictly respecting 10-min Claude floor & 429 backoff) instead of sitting
+    // on red 100% "已重置" for a full polling interval.
+    let reset_passed = known()
+        .lock()
+        .unwrap()
+        .get(tool)
+        .map(|q| {
+            q.status == "ok"
+                && q.windows
+                    .iter()
+                    .any(|w| w.used > 0.0 && w.resets_at.is_some_and(|r| r <= now && r > q.at))
+        })
+        .unwrap_or(false);
     let interval_until = match last {
-        Some(l) if manual => l.saturating_add(floor_ms(tool, true)),
+        Some(l) if manual || reset_passed => l.saturating_add(floor_ms(tool, manual)),
         Some(l) => l.saturating_add(every_ms.max(floor_ms(tool, false))),
         None => 0,
     };
@@ -1125,12 +1297,25 @@ fn cache_path() -> PathBuf {
 }
 
 pub fn load_cache() -> Vec<Quota> {
-    let Some(c) = std::fs::read_to_string(cache_path())
+    let Some(mut c) = std::fs::read_to_string(cache_path())
         .ok()
-        .and_then(|t| serde_json::from_str::<Cache>(&t).ok())
+        .and_then(|t| serde_json::from_str::<Cache>(strip_bom(&t)).ok())
     else {
         return Vec::new();
     };
+    let now = crate::now_ms();
+    // Clamp future timestamps in case the wall clock jumped backward before restart.
+    for (_, (_, until)) in c.backoff.iter_mut() {
+        if *until > now.saturating_add(3_600_000) {
+            *until = now.saturating_add(3_600_000);
+        }
+    }
+    c.last_sent.retain(|_, ts| *ts <= now.saturating_add(60_000));
+    for (_, ts) in c.last_sent.iter_mut() {
+        if *ts > now {
+            *ts = now;
+        }
+    }
     *backoff().lock().unwrap() = c.backoff;
     *last_sent().lock().unwrap() = c.last_sent;
     *known().lock().unwrap() = c.quotas.iter().map(|q| (q.tool.clone(), q.clone())).collect();
@@ -1199,9 +1384,17 @@ pub async fn query(tool: &str, proxy: Option<u16>, prev: Option<&Quota>) -> Quot
     };
     // tries that never reached the service (no connection yet, sign-in expired, tool not running):
     // look again in a minute (still bounded by floor_ms & backoff in next_at)
-    if let Err(e) = &r {
-        if e.starts_with("soon:") || e.starts_with("absent:") {
+    match &r {
+        Err(e) if e == NO_PROXY => {
+            no_proxy_tools().lock().unwrap().insert(tool.to_string());
             retry_at().lock().unwrap().insert(tool.to_string(), at.saturating_add(60_000));
+        }
+        Err(e) if e.starts_with("soon:") || e.starts_with("absent:") => {
+            no_proxy_tools().lock().unwrap().remove(tool);
+            retry_at().lock().unwrap().insert(tool.to_string(), at.saturating_add(60_000));
+        }
+        _ => {
+            no_proxy_tools().lock().unwrap().remove(tool);
         }
     }
     let r = r.map_err(|e| {
@@ -1216,7 +1409,9 @@ pub async fn query(tool: &str, proxy: Option<u16>, prev: Option<&Quota>) -> Quot
             q.tool = tool.into();
             q.name = name;
             q.status = "ok".into();
-            q.at = at;
+            if q.at == 0 {
+                q.at = at;
+            }
             q.via = if tool == "antigravity" { None } else { proxy };
             q
         }

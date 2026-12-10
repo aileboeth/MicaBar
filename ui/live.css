@@ -185,7 +185,19 @@
 .ag-list { background: var(--card); border-radius: 14px; padding: 8px 12px 4px; margin-bottom: 10px; animation: rise 0.45s var(--ease-fluid, ease) both; }
 .ag-h { font-size: 12px; color: var(--dim); display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
 .ag-h span { font-size: 10.5px; padding: 0 6px; border-radius: 999px; background: var(--ov2); color: var(--text); }
-.ag-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 8px 0; }
+.ag-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto auto 22px; align-items: center; gap: 10px; padding: 8px 0; }
+/* remove a stuck session: only shows on hover / keyboard focus */
+.ag-x {
+  width: 22px; height: 22px; padding: 0; border: none; border-radius: 7px; background: transparent;
+  color: var(--dimmer); font-size: 11px; cursor: pointer; opacity: 0; transition: opacity 0.15s ease, background 0.15s ease;
+}
+.ag-row:hover .ag-x, .ag-x:focus-visible { opacity: 1; }
+.ag-x:hover { background: var(--ov2); color: var(--text); }
+
+/* the pill is hidden while the panel, a notification card or the tour card shows (and under the
+   line): its endless spinners / pulses would keep waking the GPU compositor for nothing */
+#island:is(.expanded, .noting, .touring, .line) #pill,
+#island:is(.expanded, .noting, .touring, .line) #pill * { animation-play-state: paused !important; }
 .ag-row + .ag-row { border-top: 1px solid var(--line); }
 .ag-ic.big { width: 28px; height: 28px; }
 .ag-ic.big .brand-ic { width: 18px; height: 18px; border-radius: 4px; }

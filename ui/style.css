@@ -532,7 +532,7 @@ button.is-busy { opacity: 0.75; cursor: progress; }
   position: absolute; left: 50%; bottom: 12px; transform: translate(-50%, 8px);
   background: var(--toast-bg); color: var(--text); font-size: 12px;
   padding: 6px 12px; border-radius: 10px; opacity: 0; pointer-events: none;
-  transition: opacity 0.2s ease, transform 0.2s ease; z-index: 6; white-space: nowrap;
+  transition: opacity 0.2s ease, transform 0.2s ease; z-index: 60; white-space: nowrap; /* above the sheet (40/41) */
   box-shadow: 0 6px 18px var(--shadow);
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
@@ -896,6 +896,7 @@ body[data-mode="manager"] #menu { position: absolute; }
 .am-cell.none { display: block; color: var(--dimmer); font-size: 12px; }
 .am .meter { height: 6px; }
 .am .qrow.compact { grid-template-columns: 64px minmax(0, 1fr) 36px; }
+.am .qrow.compact .q-cnt { display: none; } /* the name needs the room; the tooltip lists the models */
 .top-row { display: flex; align-items: center; gap: 10px; padding: 6px 4px; border-top: 1px solid var(--line); cursor: pointer; border-radius: 8px; }
 .top-row:first-of-type { border-top: none; }
 .top-row:hover { background: var(--ov1); }
@@ -989,6 +990,14 @@ body[data-mode="manager"] #gear { display: none; }
 .ai-body .ring text { font-size: 17px; font-weight: 600; }
 .ai-rows { flex: 1; min-width: 0; }
 .q-where { color: var(--dimmer); }
+/* several quota pools (Antigravity): a ring per pool, named underneath */
+.ai-rings { flex: none; display: flex; flex-direction: column; gap: 8px; }
+.ai-pool { display: flex; flex-direction: column; align-items: center; gap: 3px; width: 76px; }
+.ai-pool .ring text { font-size: 14px; }
+.ai-pool-name { font-size: 11px; color: var(--dim); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* past its reset time, waiting for the next query */
+.qrow.reset .meter, .am-cell.reset .meter { opacity: 0.45; }
+.qrow.reset .q-pct, .am-cell.reset .q-pct { color: var(--dimmer); }
 
 /* system monitor */
 .sysmon { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; padding-bottom: 6px; }

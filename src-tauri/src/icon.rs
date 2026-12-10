@@ -37,6 +37,9 @@ impl IconCache {
             Some(Entry::Failed(until)) if now < *until => Some(None),
             Some(Entry::Failed(_)) => {
                 self.map.remove(key);
+                if let Some(pos) = self.order.iter().position(|k| k == key) {
+                    self.order.remove(pos);
+                }
                 None
             }
             None => None,

@@ -1,9 +1,7 @@
 //! Exit IP checks: one request through the local proxy port (foreign echo services, normally
 //! routed to the proxy node) and one without a proxy to domestic echo services (normally DIRECT).
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -70,15 +68,10 @@ fn builder() -> reqwest::ClientBuilder {
         .pool_idle_timeout(Duration::from_secs(25))
 }
 
-fn cached_client(proxy_port: Option<u16>, local_v4: Option<Ipv4Addr>) -> Result<reqwest::Client, String> {
-    static POOL: OnceLock<Mutex<HashMap<(Option<u16>, Option<Ipv4Addr>), reqwest::Client>>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (proxy_port, local_v4);
-    if let Ok(g) = pool.lock() {
-        if let Some(c) = g.get(&key) {
-            return Ok(c.clone());
-        }
-    }
+/// Builds a fresh uncached client per exit probe so switching proxy nodes never reuses a pooled
+/// tunnel from an earlier node, and DHCP IP changes never leak old clients. Keeping the returned
+/// `Client` alive until after `find_chain` still preserves the single probe connection in Mihomo.
+fn build_client(proxy_port: Option<u16>, local_v4: Option<Ipv4Addr>) -> Result<reqwest::Client, String> {
     let mut b = match proxy_port {
         Some(p) => builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).map_err(|e| e.to_string())?),
         None => builder().no_proxy(),
@@ -86,15 +79,11 @@ fn cached_client(proxy_port: Option<u16>, local_v4: Option<Ipv4Addr>) -> Result<
     if let Some(ip4) = local_v4 {
         b = b.local_address(IpAddr::V4(ip4));
     }
-    let c = b.build().map_err(|e| e.to_string())?;
-    if let Ok(mut g) = pool.lock() {
-        g.insert(key, c.clone());
-    }
-    Ok(c)
+    b.build().map_err(|e| e.to_string())
 }
 
 pub fn client(proxy_port: Option<u16>) -> Result<reqwest::Client, String> {
-    cached_client(proxy_port, None)
+    build_client(proxy_port, None)
 }
 
 fn extract_doh_a(v: &serde_json::Value) -> Option<IpAddr> {
@@ -109,7 +98,7 @@ fn extract_doh_a(v: &serde_json::Value) -> Option<IpAddr> {
 /// so neither the TUN DNS hijack nor fake-ip answers get involved.
 pub(crate) async fn resolve_direct(host: &str, bind: IpAddr) -> Option<IpAddr> {
     let c = match bind {
-        IpAddr::V4(v4) => cached_client(None, Some(v4)).ok()?,
+        IpAddr::V4(v4) => build_client(None, Some(v4)).ok()?,
         _ => builder().no_proxy().local_address(bind).timeout(Duration::from_secs(4)).build().ok()?,
     };
     let short = Duration::from_secs(4);

@@ -171,7 +171,7 @@ struct Capture {
     out: RECT,
     cached: Option<CachedDesktop>,
     scaler: Option<Scaler>,
-    meta_buf: Vec<u8>,
+    meta_buf: Vec<u32>,
 }
 
 fn intersects(a: &RECT, b: &RECT) -> bool {
@@ -313,13 +313,15 @@ impl Capture {
         let o = self.out;
         let local = RECT { left: watch.left - o.left, top: watch.top - o.top, right: watch.right - o.left, bottom: watch.bottom - o.top };
         let cap = info.TotalMetadataBufferSize as usize;
-        if self.meta_buf.len() < cap {
-            self.meta_buf.resize(cap, 0);
+        let cap_u32 = (cap + 3) / 4;
+        if self.meta_buf.len() < cap_u32 {
+            self.meta_buf.resize(cap_u32, 0);
         }
+        let buf_bytes = (self.meta_buf.len() * 4) as u32;
         let mut used = 0u32;
         if self
             .dup
-            .GetFrameMoveRects(cap as u32, self.meta_buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT, &mut used)
+            .GetFrameMoveRects(buf_bytes, self.meta_buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT, &mut used)
             .is_ok()
         {
             let n = used as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
@@ -331,7 +333,7 @@ impl Capture {
         let mut used = 0u32;
         if self
             .dup
-            .GetFrameDirtyRects(cap as u32, self.meta_buf.as_mut_ptr() as *mut RECT, &mut used)
+            .GetFrameDirtyRects(buf_bytes, self.meta_buf.as_mut_ptr() as *mut RECT, &mut used)
             .is_ok()
         {
             let n = used as usize / std::mem::size_of::<RECT>();
@@ -522,6 +524,7 @@ pub fn glass_loop(ws: Arc<WinState>, chan: FrameChannel) {
     let mut logged_err = false;
     let mut logged_frame_err = false;
     let mut was_paused = false;
+    let mut line_pause_since: Option<Instant> = None;
     loop {
         crate::perf::tick("glass");
         let has_chan = chan.lock().unwrap().is_some();
@@ -545,16 +548,22 @@ pub fn glass_loop(ws: Arc<WinState>, chan: FrameChannel) {
         let game = ws.game.load(Ordering::SeqCst);
         let hidden = ws.hidden.load(Ordering::SeqCst);
         let free = ws.free.load(Ordering::SeqCst);
+        let glass_inactive = if ws.glass_state_reported.load(Ordering::SeqCst) {
+            ws.glass_inactive.load(Ordering::SeqCst)
+        } else {
+            ws.glass_inactive.load(Ordering::SeqCst)
+                || hot.shape_style_line
+                || (hot.line_when_maximized && ws.maximized.load(Ordering::SeqCst))
+        };
         let line_paused = !ws.expanded.load(Ordering::SeqCst)
             && !ws.noting.load(Ordering::SeqCst)
             && !ws.tour.load(Ordering::SeqCst)
             && !ws.edit.load(Ordering::SeqCst)
-            && (ws.glass_inactive.load(Ordering::SeqCst)
-                || hot.shape_style_line
-                || (hot.line_when_maximized && ws.maximized.load(Ordering::SeqCst)));
-        let paused = game || hidden || free || line_paused || !has_chan;
+            && glass_inactive;
         let hwnd = ws.hwnd.load(Ordering::SeqCst);
-        if paused || hwnd == 0 {
+        let hard_paused = game || hidden || free || !has_chan || hwnd == 0;
+        if hard_paused {
+            line_pause_since = None;
             cap = None;
             last_region = None;
             last_crop = None;
@@ -568,9 +577,34 @@ pub fn glass_loop(ws: Arc<WinState>, chan: FrameChannel) {
             } else {
                 last_raw.clear();
             }
-            let sleep_ms = if line_paused && has_chan && !game && !hidden && !free { 100 } else { 300 };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
+            std::thread::sleep(Duration::from_millis(300));
             continue;
+        }
+        if line_paused {
+            // Stop acquiring frames immediately; defer DXGI/D3D11 teardown by 2s so brief hover/
+            // maximize/unmaximize transitions don't thrash DuplicateOutput, while steady `.line`
+            // mode still releases DXGI and buffers completely.
+            let since = *line_pause_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(2) {
+                cap = None;
+                last_region = None;
+                last_crop = None;
+                last_checked = None;
+                if !was_paused {
+                    was_paused = true;
+                    px_buf = Vec::new();
+                    last_raw = Vec::new();
+                    blur_tmp = Vec::new();
+                    col_sums = Vec::new();
+                } else {
+                    last_raw.clear();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        if line_pause_since.take().is_some() && cap.is_some() {
+            pending_force = true;
         }
         was_paused = false;
         if let Some(t) = fail_until {

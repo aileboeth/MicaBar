@@ -192,19 +192,19 @@ fn problem_kind(w: &Watch) -> Option<String> {
 
 // ---------- probes ----------
 
-/// The real uplink: up, not a TUN or virtual adapter, with an IPv4 gateway (lowest metric).
+/// The real uplink: up, not a TUN, overlay VPN or virtual adapter, with an IPv4 gateway (lowest metric).
 fn uplink() -> Option<(String, Ipv4Addr)> {
     let ads = ipconfig::get_adapters().ok()?;
     let mut best: Option<(u32, String, Ipv4Addr)> = None;
     for a in &ads {
-        if a.oper_status() != ipconfig::OperStatus::IfOperStatusUp || proxy::looks_like_tun(a) || proxy::is_virtual_nic(a) {
+        if a.oper_status() != ipconfig::OperStatus::IfOperStatusUp
+            || proxy::looks_like_tun(a)
+            || proxy::is_virtual_nic(a)
+            || proxy::is_overlay_or_vpn(a)
+        {
             continue;
         }
-        let has_usable_v4 = a.ip_addresses().iter().any(|i| match i {
-            IpAddr::V4(v) => !v.is_loopback() && !v.is_link_local() && !v.is_unspecified(),
-            _ => false,
-        });
-        if !has_usable_v4 {
+        if proxy::usable_ipv4(a).is_none() {
             continue;
         }
         let Some(gw) = a.gateways().iter().find_map(|g| match g {
@@ -293,20 +293,21 @@ fn ping(ip: Ipv4Addr, timeout_ms: u32) -> Option<u32> {
     }
 }
 
-static RESOLVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static DNS_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static SOCK_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-struct ResolveGuard;
-impl Drop for ResolveGuard {
+struct CounterGuard(&'static AtomicUsize);
+impl Drop for CounterGuard {
     fn drop(&mut self) {
-        RESOLVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// A fresh DNS lookup (the resolver cache bypassed), through the system's DNS settings.
-/// Capped at 2 concurrent background threads so DNS outages never leak dozens of threads.
+/// Capped at 8 concurrent threads so 3 fallback hosts + retry + manual diagnose never starve each other.
 fn resolve(host: &str, timeout: Duration) -> Result<u32, String> {
-    if RESOLVE_WORKERS
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 2).then_some(n + 1))
+    if DNS_WORKERS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 8).then_some(n + 1))
         .is_err()
     {
         return Err(crate::i18n::t("DNS 服务器没有回应").into());
@@ -315,7 +316,7 @@ fn resolve(host: &str, timeout: Duration) -> Result<u32, String> {
     let t = Instant::now();
     let host = host.to_string();
     std::thread::spawn(move || {
-        let _guard = ResolveGuard;
+        let _guard = CounterGuard(&DNS_WORKERS);
         let _ = tx.send(crate::dns::query_fresh(&host));
     });
     match rx.recv_timeout(timeout) {
@@ -341,8 +342,8 @@ fn probe_dns(timeout: Duration) -> Result<u32, String> {
 }
 
 fn resolve_socket_timed(host: &str, port: u16, timeout: Duration) -> Result<SocketAddr, String> {
-    if RESOLVE_WORKERS
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 2).then_some(n + 1))
+    if SOCK_WORKERS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 6).then_some(n + 1))
         .is_err()
     {
         return Err(crate::i18n::t("DNS 服务器没有回应").into());
@@ -350,12 +351,19 @@ fn resolve_socket_timed(host: &str, port: u16, timeout: Duration) -> Result<Sock
     let (tx, rx) = mpsc::channel();
     let host_owned = host.to_string();
     std::thread::spawn(move || {
-        let _guard = ResolveGuard;
+        let _guard = CounterGuard(&SOCK_WORKERS);
         use std::net::ToSocketAddrs;
-        let r = (host_owned.as_str(), port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next());
+        let r = (host_owned.as_str(), port).to_socket_addrs().ok().and_then(|it| {
+            // Prefer IPv4 so IPv4-only TUN adapters don't fail on AAAA records
+            let mut first_v6 = None;
+            for sa in it {
+                if sa.is_ipv4() {
+                    return Some(sa);
+                }
+                first_v6.get_or_insert(sa);
+            }
+            first_v6
+        });
         let _ = tx.send(r);
     });
     match rx.recv_timeout(timeout) {
@@ -695,7 +703,11 @@ pub fn diagnose(auto: bool, progress: &dyn Fn(&Report)) -> Report {
         r.steps[4].status = "run";
         progress(&r);
         let name = inf.client.clone().unwrap_or_else(|| crate::i18n::t("代理").into());
-        let port = inf.local_port.or_else(|| inf.system_proxy.as_deref().and_then(proxy::port_from_proxy_server));
+        let port = if inf.tun && inf.core_running && inf.local_port.is_none() {
+            None
+        } else {
+            inf.local_port.or_else(|| inf.system_proxy.as_deref().and_then(proxy::port_from_proxy_server))
+        };
         match port {
             Some(p) if port_open(p) => set(&mut r, 4, "ok", crate::tr!("{0} · 端口 {1}", name, p), None),
             Some(p) => {
@@ -703,7 +715,18 @@ pub fn diagnose(auto: bool, progress: &dyn Fn(&Report)) -> Report {
                 let why = if inf.client_running { String::new() } else { crate::tr!("（{0} 没在运行）", name) };
                 set(&mut r, 4, "fail", crate::tr!("端口 {0} 没有程序在监听{1}", p, why), None);
             }
-            None if inf.core_running => set(&mut r, 4, "ok", format!("{name} · TUN"), None),
+            None if inf.core_running => {
+                let stale_sys = inf
+                    .system_proxy
+                    .as_deref()
+                    .and_then(proxy::port_from_proxy_server)
+                    .filter(|&p| !port_open(p));
+                if let Some(sp) = stale_sys {
+                    set(&mut r, 4, "warn", crate::tr!("{0} · TUN（残留系统代理 :{1}）", name, sp), None);
+                } else {
+                    set(&mut r, 4, "ok", format!("{name} · TUN"), None);
+                }
+            }
             None => {
                 core_ok = false;
                 set(&mut r, 4, "fail", crate::tr!("{0} 的内核没在运行", name), None);
@@ -743,7 +766,12 @@ pub fn diagnose(auto: bool, progress: &dyn Fn(&Report)) -> Report {
     } else if st(3) == "fail" && st(1) == "warn" {
         (Some(crate::i18n::t("路由器连不上")), crate::i18n::t("连不上路由器，外网也不通").into(), crate::i18n::t("看看路由器 / 光猫的灯是否正常，重启一下路由器通常能好；用 Wi-Fi 的话试试重新连接。").into(), vec![fix("netsettings", crate::i18n::t("打开网络设置"), true), fix("retry", crate::i18n::t("再测一次"), false)])
     } else if st(3) == "fail" {
-        (Some(crate::i18n::t("宽带断了")), crate::i18n::t("路由器是通的，但外网不通").into(), crate::i18n::t("多半是宽带这一段的问题：光猫掉线、欠费或运营商故障。重启光猫试试，不行就联系运营商。").into(), vec![fix("retry", crate::i18n::t("再测一次"), true)])
+        let verdict = if up.is_some() {
+            crate::i18n::t("路由器是通的，但外网不通")
+        } else {
+            crate::i18n::t("外网不通")
+        };
+        (Some(crate::i18n::t("宽带断了")), verdict.into(), crate::i18n::t("多半是宽带这一段的问题：光猫掉线、欠费或运营商故障。重启光猫试试，不行就联系运营商。").into(), vec![fix("retry", crate::i18n::t("再测一次"), true)])
     } else if st(2) == "fail" {
         (Some(crate::i18n::t("DNS 坏了")), crate::i18n::t("能连外网，但域名解析失败").into(), crate::i18n::t("网址变不成 IP，所以网页打不开。先刷新 DNS 缓存；还不行就把网卡的 DNS 改成 223.5.5.5 / 119.29.29.29。").into(), vec![fix("flushdns", crate::i18n::t("刷新 DNS 缓存"), true), fix("netsettings", crate::i18n::t("打开网络设置"), false)])
     } else if proxied && !core_ok {
@@ -852,7 +880,9 @@ pub fn set_system_proxy(server: &str) -> Result<(), String> {
 pub fn restore_system_proxy() -> Result<(), String> {
     let good = W.lock().unwrap().good_proxy.clone().ok_or(crate::i18n::t("不知道原来的系统代理是什么"))?;
     set_system_proxy(&good)?;
+    W.lock().unwrap().proxy_off_since = None;
     clear_sysproxy();
+    crate::wake_collector();
     Ok(())
 }
 
@@ -911,6 +941,12 @@ fn finish(mut r: Report) -> Report {
         r.down_since = if net_showing { w.problem.as_ref().and_then(|p| p.down_since) } else { None }.or(Some(now));
         // a network outage outranks a changed system proxy
         w.problem = Some(r.clone());
+        w.last = Some(r.clone());
+        // Signal watch_loop to pull all probe timers onto the 5s recovery cadence
+        drop(w);
+        notify_network_change();
+        publish();
+        return r;
     }
     w.last = Some(r.clone());
     drop(w);

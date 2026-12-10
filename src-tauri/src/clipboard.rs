@@ -464,9 +464,10 @@ fn prune(s: &mut Store) -> bool {
                 log("clip: switching history to disk failed; keeping in memory");
             }
         } else {
-            // disk -> memory: read all payloads & thumbnails in first; only remove_dir_all if none failed
+            // disk -> memory: migrate readable items into RAM and drop corrupt/unreadable entries so
+            // one bad DPAPI blob can never trap the user in disk mode after choosing memory-only.
             let mut loaded_mem = HashMap::new();
-            let mut ok = true;
+            let mut corrupt_ids: HashSet<u64> = HashSet::new();
             for it in &s.items {
                 if has_blob(it) {
                     let bp = blob_path(it.id);
@@ -476,8 +477,8 @@ fn prune(s: &mut Store) -> bool {
                                 loaded_mem.insert(it.id, d);
                             }
                             None => {
-                                ok = false;
-                                break;
+                                corrupt_ids.insert(it.id);
+                                continue;
                             }
                         }
                     }
@@ -485,27 +486,27 @@ fn prune(s: &mut Store) -> bool {
                 if it.kind == "image" && !s.thumbs.contains_key(&it.id) {
                     let tp = thumb_path(it.id);
                     if tp.exists() {
-                        match read_enc(&tp).and_then(|b| String::from_utf8(b).ok()) {
-                            Some(tb) => {
-                                s.thumbs.insert(it.id, tb);
-                            }
-                            None => {
-                                ok = false;
-                                break;
-                            }
+                        if let Some(tb) = read_enc(&tp).and_then(|b| String::from_utf8(b).ok()) {
+                            s.thumbs.insert(it.id, tb);
                         }
                     }
                 }
             }
-            if ok {
-                s.mem.extend(loaded_mem);
-                s.disk = false;
-                let _ = std::fs::remove_dir_all(dir());
-                log("clip: history now kept in memory only");
-                changed = true;
-            } else {
-                log("clip: switching history to memory aborted because encrypted files could not be read");
+            if !corrupt_ids.is_empty() {
+                log(format!(
+                    "clip: skipped {} unreadable encrypted item(s) while switching to memory mode",
+                    corrupt_ids.len()
+                ));
+                s.items.retain(|it| !corrupt_ids.contains(&it.id));
+                for id in corrupt_ids {
+                    s.thumbs.remove(&id);
+                }
             }
+            s.mem.extend(loaded_mem);
+            s.disk = false;
+            let _ = std::fs::remove_dir_all(dir());
+            log("clip: history now kept in memory only");
+            changed = true;
         }
     }
     let days = settings::num_at("clip.days", 7.0).max(0.0);
@@ -721,17 +722,21 @@ fn owner_app_from_hwnd(hwnd: isize) -> (String, String) {
 enum RawClip {
     Utf16(Vec<u8>),
     TextTooLong,
-    Png { png: Vec<u8>, dib_fallback: Option<Vec<u8>> },
+    Png { png: Vec<u8>, seq: u32 },
     Dib(Vec<u8>),
     ImageTooBig,
 }
 
 /// Copies only raw bytes out while holding the clipboard open (< 1 ms), then closes immediately.
 fn capture_raw() -> Option<(RawClip, isize)> {
-    use windows_sys::Win32::System::DataExchange::{GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable};
+    use windows_sys::Win32::System::DataExchange::{
+        GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    };
     use windows_sys::Win32::System::Memory::GlobalSize;
-    let owner = unsafe { GetClipboardOwner() } as isize;
     let _g = open(std::ptr::null_mut())?;
+    // Query owner & sequence AFTER opening so retries reflect the final clipboard owner.
+    let owner = unsafe { GetClipboardOwner() } as isize;
+    let seq = unsafe { GetClipboardSequenceNumber() };
     if settings::bool_at("clip.skipPrivate", true) && private_marked() {
         return None;
     }
@@ -762,14 +767,9 @@ fn capture_raw() -> Option<(RawClip, isize)> {
             }
             if let Some(png_bytes) = global_bytes_capped(h, MAX_IMAGE_BYTES) {
                 if png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    let dib_fb = if IsClipboardFormatAvailable(CF_DIBV5) != 0 {
-                        global_bytes_capped(GetClipboardData(CF_DIBV5) as _, MAX_RAW_DIB_BYTES)
-                    } else if IsClipboardFormatAvailable(CF_DIB) != 0 {
-                        global_bytes_capped(GetClipboardData(CF_DIB) as _, MAX_RAW_DIB_BYTES)
-                    } else {
-                        None
-                    };
-                    return Some((RawClip::Png { png: png_bytes, dib_fallback: dib_fb }, owner));
+                    // Avoid eagerly copying up to 160 MB CF_DIBV5/CF_DIB while holding OpenClipboard;
+                    // fallback DIB is only fetched if `png_decode` fails and clipboard sequence matches.
+                    return Some((RawClip::Png { png: png_bytes, seq }, owner));
                 }
             }
         }
@@ -786,6 +786,25 @@ fn capture_raw() -> Option<(RawClip, isize)> {
         }
     }
     None
+}
+
+fn capture_dib_fallback(expected_seq: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::DataExchange::{
+        GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    };
+    let _g = open(std::ptr::null_mut())?;
+    if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+        return None;
+    }
+    unsafe {
+        if IsClipboardFormatAvailable(CF_DIBV5) != 0 {
+            global_bytes_capped(GetClipboardData(CF_DIBV5) as _, MAX_RAW_DIB_BYTES)
+        } else if IsClipboardFormatAvailable(CF_DIB) != 0 {
+            global_bytes_capped(GetClipboardData(CF_DIB) as _, MAX_RAW_DIB_BYTES)
+        } else {
+            None
+        }
+    }
 }
 
 fn extract_channel(val: u32, mask: u32) -> u8 {
@@ -1071,7 +1090,7 @@ fn process_update() {
             let hash = hash_text(&t);
             Decoded::Text { text: t, char_len, byte_len, hash }
         }
-        RawClip::Png { png, dib_fallback } => {
+        RawClip::Png { png, seq } => {
             if let Some((rgba, w, h)) = png_decode(&png) {
                 let hash = hash_image(&rgba, w, h);
                 Decoded::Image {
@@ -1081,7 +1100,7 @@ fn process_update() {
                     h,
                     hash,
                 }
-            } else if let Some(dib) = dib_fallback.and_then(|d| decode_dib(&d)) {
+            } else if let Some(dib) = capture_dib_fallback(seq).and_then(|d| decode_dib(&d)) {
                 let (rgba, w, h) = dib;
                 let hash = hash_image(&rgba, w, h);
                 Decoded::Image {
@@ -1179,12 +1198,14 @@ fn process_update() {
             it.more = char_len > PREVIEW_CHARS;
             if char_len <= INLINE_CHARS {
                 it.text = Some(text);
-            } else if disk_mode {
-                let Some(enc) = protect(text.as_bytes(), false) else { return };
-                if !write_cipher_file(&blob_path(reserved_id), &enc) {
-                    return;
-                }
             } else {
+                // Keep raw bytes in `mem_blob` until commit so toggling disk -> memory mid-encode never loses data.
+                if disk_mode {
+                    let Some(enc) = protect(text.as_bytes(), false) else { return };
+                    if !write_cipher_file(&blob_path(reserved_id), &enc) {
+                        return;
+                    }
+                }
                 mem_blob = Some(text.into_bytes());
             }
         }
@@ -1216,32 +1237,37 @@ fn process_update() {
                     let _ = std::fs::remove_file(blob_path(reserved_id));
                     return;
                 }
-            } else {
-                mem_blob = Some(png_bytes);
             }
+            mem_blob = Some(png_bytes);
             mem_thumb = Some(th);
         }
     }
 
-    with_store(|s| {
+    let committed = with_store(|s| {
         // Handle edge case if user toggled disk <-> memory mid-encode
         if s.disk != disk_mode {
             if s.disk {
                 if let Some(ref b) = mem_blob {
                     if !write_enc(&blob_path(reserved_id), b) {
-                        return;
+                        return false;
                     }
                 }
                 if let Some(ref tb) = mem_thumb {
                     let _ = write_enc(&thumb_path(reserved_id), tb.as_bytes());
                 }
-            } else if let Some(b) = read_enc(&blob_path(reserved_id)) {
-                s.mem.insert(reserved_id, b);
-                let _ = std::fs::remove_file(blob_path(reserved_id));
-                let _ = std::fs::remove_file(thumb_path(reserved_id));
+            } else {
+                // Switched disk -> memory mid-encode: store already-retained `mem_blob` in RAM and purge disk files
+                if let Some(b) = mem_blob {
+                    s.mem.insert(reserved_id, b);
+                } else if has_blob(&it) {
+                    return false;
+                }
+                let _ = std::fs::remove_dir_all(dir());
             }
-        } else if let Some(b) = mem_blob {
-            s.mem.insert(reserved_id, b);
+        } else if !s.disk {
+            if let Some(b) = mem_blob {
+                s.mem.insert(reserved_id, b);
+            }
         }
         if let Some(tb) = mem_thumb {
             s.thumbs.insert(reserved_id, tb);
@@ -1249,8 +1275,11 @@ fn process_update() {
         s.items.insert(0, it);
         prune(s);
         save_index(s);
+        true
     });
-    changed(true);
+    if committed {
+        changed(true);
+    }
 }
 
 fn capture_worker() {
@@ -1532,8 +1561,12 @@ pub fn copy(id: u64) -> Result<(), String> {
 
     // formats: (id, bytes), encoded before opening clipboard
     let mut formats: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut resolved_hash = hash;
     if kind == "image" {
         let (rgba, w, h) = png_decode(&payload).ok_or_else(|| crate::i18n::t("读不到这条记录的内容"))?;
+        if resolved_hash == 0 {
+            resolved_hash = hash_image(&rgba, w, h);
+        }
         let dib_v5 = build_dib_v5(&rgba, w, h);
         let dib_v1 = build_dib_v1(&rgba, w, h);
         let png_fmt = clip_formats().png;
@@ -1544,15 +1577,26 @@ pub fn copy(id: u64) -> Result<(), String> {
         formats.push((CF_DIB, dib_v1));
     } else {
         let t = String::from_utf8(payload).map_err(|e| e.to_string())?;
+        if resolved_hash == 0 {
+            resolved_hash = hash_text(&t);
+        }
         let mut u: Vec<u8> = t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         u.extend_from_slice(&[0, 0]);
         formats.push((CF_UNICODETEXT, u));
+    }
+    if hash == 0 && resolved_hash != 0 {
+        with_store(|s| {
+            if let Some(it) = s.items.iter_mut().find(|i| i.id == id) {
+                it.hash = resolved_hash;
+                save_index(s);
+            }
+        });
     }
 
     // Pass NULL (not HWND_CLIP!) so other apps calling EmptyClipboard() never block on our window thread,
     // and only set OWN_SET AFTER open() succeeds!
     let _g = open(std::ptr::null_mut()).ok_or_else(|| crate::i18n::t("剪贴板正被别的程序占用，稍后再试"))?;
-    OWN_SET.store(hash, Ordering::SeqCst);
+    OWN_SET.store(resolved_hash, Ordering::SeqCst);
     unsafe {
         if EmptyClipboard() == 0 {
             OWN_SET.store(0, Ordering::SeqCst);

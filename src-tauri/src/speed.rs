@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ferrisetw::parser::Parser;
@@ -21,6 +21,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub type Counters = Arc<Mutex<HashMap<u32, (u64, u64)>>>;
 
 static TRACE: OnceLock<Mutex<Option<UserTrace>>> = OnceLock::new();
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 static PROXY_PORTS: [AtomicU16; 8] = [
     AtomicU16::new(0),
@@ -64,13 +66,14 @@ fn is_proxy_port(raw_port: u16) -> bool {
     if raw_port == 0 {
         return false;
     }
+    // ferrisetw parses TDH_OUTTYPE_PORT via from_ne_bytes on big-endian network bytes.
     let be = u16::from_be(raw_port);
     for slot in &PROXY_PORTS {
         let p = slot.load(Ordering::Relaxed);
         if p == 0 {
             break;
         }
-        if p == be || p == raw_port {
+        if p == be {
             return true;
         }
     }
@@ -311,6 +314,15 @@ fn tune_running_session() {
 }
 
 pub fn start() -> Result<Counters, String> {
+    let epoch = STOP_EPOCH.load(Ordering::SeqCst);
+    let _guard = LIFECYCLE.lock().unwrap();
+    if STOP_EPOCH.load(Ordering::SeqCst) != epoch {
+        return Err("stopped".into());
+    }
+    // Explicitly stop any previously held trace handle before starting a new session.
+    if let Some(old) = TRACE.get_or_init(|| Mutex::new(None)).lock().unwrap().take() {
+        let _ = old.stop();
+    }
     // A previous instance that crashed leaves its session behind; stop it first via ControlTraceW.
     stop_stale_session();
 
@@ -365,15 +377,26 @@ pub fn start() -> Result<Counters, String> {
         .enable(dns_provider())
         .start_and_process()
         .map_err(|e| format!("{e:?}"))?;
+    if STOP_EPOCH.load(Ordering::SeqCst) != epoch {
+        let _ = trace.stop();
+        return Err("stopped".into());
+    }
     tune_running_session();
     TRACE.get_or_init(|| Mutex::new(None)).lock().unwrap().replace(trace);
     Ok(counters)
 }
 
 pub fn stop() {
-    if let Some(t) = TRACE.get() {
-        if let Some(trace) = t.lock().unwrap().take() {
+    STOP_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let _guard = LIFECYCLE.lock().unwrap();
+    let had = TRACE
+        .get()
+        .and_then(|t| t.lock().unwrap().take())
+        .map(|trace| {
             let _ = trace.stop();
-        }
+        })
+        .is_some();
+    if !had {
+        stop_stale_session();
     }
 }

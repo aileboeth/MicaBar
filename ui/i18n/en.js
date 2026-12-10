@@ -550,7 +550,7 @@ I18N.add("en", {
 "Claude 显示": "Claude shows",
 "Codex 显示": "Codex shows",
 "Antigravity 显示": "Antigravity shows",
-"两组模型（Gemini、Claude / GPT）各有 5 小时和每周额度，环显示用得多的那一组": "Two model pools (Gemini, Claude / GPT) each have 5-hour and weekly quotas; the ring shows the more used pool",
+"两组模型（Gemini、Claude / GPT）各有 5 小时和每周额度：胶囊里一个环两圈，外圈 Gemini、内圈 Claude / GPT（选「两圈」时每组显示用得多的那个）；AI 额度页每组一个环": "Two model pools (Gemini, Claude / GPT) each have 5-hour and weekly quotas: in the pill one ring with two arcs, outer Gemini, inner Claude / GPT (with “both”, each pool shows its more used window); on the AI quota page one ring per pool",
 "Grok 显示": "Grok shows",
 "用到多少变成提醒色": "Turns to the notice color at",
 "用到多少变成警告色": "Turns to the warning color at",
@@ -1061,5 +1061,13 @@ I18N.add("en", {
 "没能放进剪贴板": "Couldn't put it on the clipboard",
 "{0} 条记录": "{0} entries",
 "已置顶": "Pinned",
-"复制 {0}": "Copy {0}"
+"复制 {0}": "Copy {0}",
+"移除这一条（任务早已结束却一直显示时用）": "Remove this entry (for a task that ended long ago but keeps showing)",
+"读取 override.yaml 失败: {0}": "Could not read override.yaml: {0}",
+"解析 override.yaml 失败，为避免清空已有覆写已取消: {0}": "Could not parse override.yaml; cancelled so the existing overrides are not wiped: {0}",
+"正在切换出口控制，请稍候": "Exit control is switching, please wait",
+"规则内容无效": "Invalid rule content",
+"正在更新中，请稍候": "Updating, please wait",
+"{0} · TUN（残留系统代理 :{1}）": "{0} · TUN (leftover system proxy :{1})",
+"外网不通": "No internet"
 });

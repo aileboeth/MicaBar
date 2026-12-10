@@ -86,7 +86,8 @@ pub fn invalidate_cache() {
 }
 
 /// Reads newly cached A/AAAA names and resolves them from the local cache only (no network query),
-/// skipping names already queried within the last 120s so `Dnscache` isn't hit with 1000+ RPCs/10s.
+/// skipping names whose last successful query TTL (clamped 5..=120s) has not yet expired so
+/// `Dnscache` isn't hit with 1000+ RPCs/10s while short-TTL rotations and transient failures retry.
 pub fn read_cache() -> HashMap<IpAddr, String> {
     let mut out = HashMap::new();
     unsafe {
@@ -95,38 +96,39 @@ pub fn read_cache() -> HashMap<IpAddr, String> {
             return out;
         }
         let now = Instant::now();
-        let mut seen_guard = seen_queries().lock().unwrap();
-        if seen_guard.len() > 8192 {
-            seen_guard.retain(|_, t| now.duration_since(*t) < Duration::from_secs(120));
-        }
         let mut names: Vec<(String, String, u16)> = Vec::new();
-        let mut batch: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
-        let mut cur = head;
-        while !cur.is_null() {
-            let e = &*cur;
-            if e.wtype == DNS_TYPE_A || e.wtype == DNS_TYPE_AAAA {
-                let raw = wstr(e.name);
-                let norm = raw.trim().trim_end_matches('.').to_lowercase();
-                if !norm.is_empty() && batch.insert((norm.clone(), e.wtype)) {
-                    let fresh_enough = seen_guard
-                        .get(&(norm.clone(), e.wtype))
-                        .map(|t| now.duration_since(*t) < Duration::from_secs(120))
-                        .unwrap_or(false);
-                    if !fresh_enough {
-                        seen_guard.insert((norm.clone(), e.wtype), now);
-                        names.push((raw, norm, e.wtype));
+        {
+            let mut seen_guard = seen_queries().lock().unwrap();
+            if seen_guard.len() > 8192 {
+                seen_guard.retain(|_, exp| now < *exp);
+            }
+            let mut batch: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
+            let mut cur = head;
+            while !cur.is_null() {
+                let e = &*cur;
+                if e.wtype == DNS_TYPE_A || e.wtype == DNS_TYPE_AAAA {
+                    let raw = wstr(e.name);
+                    let norm = raw.trim().trim_end_matches('.').to_lowercase();
+                    if !norm.is_empty() && batch.insert((norm.clone(), e.wtype)) {
+                        let fresh_enough = seen_guard
+                            .get(&(norm.clone(), e.wtype))
+                            .map(|exp| now < *exp)
+                            .unwrap_or(false);
+                        if !fresh_enough {
+                            names.push((raw, norm, e.wtype));
+                        }
                     }
                 }
+                let next = e.next;
+                if !e.name.is_null() {
+                    DnsFree(e.name as *mut c_void, DNS_FREE_FLAT);
+                }
+                DnsFree(cur as *mut c_void, DNS_FREE_FLAT);
+                cur = next;
             }
-            let next = e.next;
-            if !e.name.is_null() {
-                DnsFree(e.name as *mut c_void, DNS_FREE_FLAT);
-            }
-            DnsFree(cur as *mut c_void, DNS_FREE_FLAT);
-            cur = next;
         }
-        drop(seen_guard);
         let head_size = std::mem::size_of::<DnsRecordHead>();
+        let mut queried: Vec<((String, u16), Instant)> = Vec::new();
         for (query_name, norm_name, t) in names {
             let w: Vec<u16> = query_name.encode_utf16().chain(std::iter::once(0)).collect();
             let mut res: *mut DnsRecordHead = std::ptr::null_mut();
@@ -138,12 +140,16 @@ pub fn read_cache() -> HashMap<IpAddr, String> {
                 continue;
             }
             let mut r = res;
+            let mut got_any = false;
+            let mut min_ttl = u32::MAX;
             while !r.is_null() {
                 let rec = &*r;
                 let data = (r as *const u8).add(head_size);
                 if rec.wtype == DNS_TYPE_A && rec.data_len >= 4 {
                     let b = std::ptr::read_unaligned(data as *const [u8; 4]);
                     out.insert(IpAddr::V4(Ipv4Addr::from(b)), norm_name.clone());
+                    got_any = true;
+                    min_ttl = min_ttl.min(rec.ttl);
                 } else if rec.wtype == DNS_TYPE_AAAA && rec.data_len >= 16 {
                     let mut b = [0u8; 16];
                     std::ptr::copy_nonoverlapping(data, b.as_mut_ptr(), 16);
@@ -153,10 +159,27 @@ pub fn read_cache() -> HashMap<IpAddr, String> {
                         None => IpAddr::V6(v6),
                     };
                     out.insert(ip, norm_name.clone());
+                    got_any = true;
+                    min_ttl = min_ttl.min(rec.ttl);
                 }
                 r = rec.next;
             }
             DnsRecordListFree(res, DNS_FREE_RECORD_LIST);
+            if got_any {
+                let ttl_secs = if min_ttl == u32::MAX { 60 } else { min_ttl.clamp(5, 120) as u64 };
+                queried.push(((norm_name, t), Instant::now() + Duration::from_secs(ttl_secs)));
+            }
+        }
+        if !queried.is_empty() {
+            if let Ok(mut seen_guard) = seen_queries().lock() {
+                if seen_guard.len() + queried.len() > 8192 {
+                    let now2 = Instant::now();
+                    seen_guard.retain(|_, exp| now2 < *exp);
+                }
+                for (k, exp) in queried {
+                    seen_guard.insert(k, exp);
+                }
+            }
         }
     }
     out

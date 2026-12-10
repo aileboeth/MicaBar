@@ -212,7 +212,8 @@ const Charts = (() => {
   function glideTo(id, d, i, instant) {
     let g = glide.get(id);
     const tx = d.X(i);
-    if (!g) { g = { x: tx, v: 0, tx, i, raf: 0 }; glide.set(id, g); instant = true; }
+    // i: -1 at first, so entering on any sample (index 0 too) reports it to onScrub
+    if (!g) { g = { x: tx, v: 0, tx, i: -1, raf: 0 }; glide.set(id, g); instant = true; }
     if (g.i !== i) { g.i = i; scrubCb.get(id)?.(i); }
     g.tx = tx;
     if (instant || reduced()) {
@@ -406,15 +407,18 @@ const Charts = (() => {
   }
 
   /** Sparkline: one series, no axes. cls colours it (default: the de-emphasis hue); area fills under it. */
+  // key: what the sparkline belongs to (an app); its gradient id then stays the same from one redraw
+  // to the next, so an unchanged sparkline is unchanged markup (no rewrite every second)
   let sparkN = 0;
-  function spark(values, w = 90, h = 22, cls = "", area = false) {
+  const keyId = (k) => { let x = 5381; for (const c of String(k)) x = ((x * 33) ^ c.codePointAt(0)) >>> 0; return x.toString(36); };
+  function spark(values, w = 90, h = 22, cls = "", area = false, key = null) {
     const max = Math.max(...values, 0);
     if (!(max > 0) || values.length < 2) return `<svg class="spark ${cls}" width="${w}" height="${h}"></svg>`;
     const X = (i) => (i / (values.length - 1)) * (w - 2) + 1;
     const Y = (v) => h - 2 - (v / max) * (h - 4);
     const pts = values.map((v, i) => [X(i), Y(v)]);
     const d = curve(pts);
-    const id = `sg${++sparkN % 1000}`;
+    const id = key != null ? `sg-${keyId(key)}` : `sg${++sparkN % 1000}`;
     const fill = area ? `<defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="currentColor" stop-opacity="0.3"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs><path class="spark-area" style="fill:url(#${id});stroke:none" d="${d}L${X(values.length - 1).toFixed(1)},${h}L1,${h}Z"/>` : "";
     return `<svg class="spark ${cls}" width="${w}" height="${h}">${fill}<path d="${d}"/></svg>`;
   }

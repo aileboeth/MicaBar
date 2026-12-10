@@ -36,14 +36,41 @@ fn run(emit: impl Fn([f32; BANDS])) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    let mut last_err = String::new();
+    let mut fail_streak: u32 = 0;
     loop {
         while !WANTED.load(Ordering::SeqCst) {
+            last_err.clear();
+            fail_streak = 0;
             std::thread::sleep(Duration::from_millis(300));
         }
-        if let Err(e) = capture(&emit) {
-            crate::log(format!("music bars: {e}"));
-            emit([0.0; BANDS]);
-            std::thread::sleep(Duration::from_secs(3));
+        match capture(&emit) {
+            Ok(()) => {
+                last_err.clear();
+                fail_streak = 0;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg != last_err {
+                    crate::log(format!("music bars: {msg}"));
+                    last_err = msg;
+                }
+                if fail_streak == 0 {
+                    emit([0.0; BANDS]);
+                }
+                fail_streak = fail_streak.saturating_add(1);
+                let wait_secs = match fail_streak {
+                    1 => 3,
+                    2 => 15,
+                    _ => 30,
+                };
+                for _ in 0..wait_secs {
+                    if !WANTED.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
         }
     }
 }
@@ -124,6 +151,9 @@ fn capture(emit: &impl Fn([f32; BANDS])) -> windows::core::Result<()> {
         let cur_id = endpoint_id(&dev);
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let fmt = client.GetMixFormat()?;
+        if fmt.is_null() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8889_0008u32 as i32)));
+        }
         let parsed = inspect_format(fmt);
         let channels = std::ptr::addr_of!((*fmt).nChannels).read_unaligned() as usize;
         let block_align = std::ptr::addr_of!((*fmt).nBlockAlign).read_unaligned() as usize;
@@ -131,18 +161,22 @@ fn capture(emit: &impl Fn([f32; BANDS])) -> windows::core::Result<()> {
         let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, fmt, None);
         CoTaskMemFree(Some(fmt as *const _));
         init_res?;
-        let Some((sample_fmt, bytes_per_ch)) = parsed.filter(|_| channels > 0 && rate > 0.0) else {
+        let Some((sample_fmt, bytes_per_ch)) = parsed.filter(|(_, bpc)| {
+            channels > 0 && rate > 0.0 && block_align >= channels.saturating_mul(*bpc)
+        }) else {
             return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8889_0008u32 as i32)));
         };
-        let frame_stride = block_align.max(channels * bytes_per_ch);
+        let frame_stride = block_align;
         let cap: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
 
-        // band centres, log-spaced 60 Hz .. 10 kHz; Goertzel 2*cos(w) and Hann window precomputed
+        // band centres, log-spaced 60 Hz .. min(10 kHz, 0.42 * rate) so 8/16 kHz BT-HFP endpoints never alias past Nyquist
+        let top_hz = (rate * 0.42).min(10_000.0).max(240.0);
+        let max_side = (rate * 0.48).max(120.0);
         let coeffs: [[f32; 3]; BANDS] = std::array::from_fn(|b| {
-            let f = 60.0 * (10_000.0f32 / 60.0).powf(b as f32 / (BANDS - 1) as f32);
-            [f * 0.85, f, f * 1.18].map(|freq| {
-                let w = 2.0 * std::f32::consts::PI * freq / rate;
+            let f = 60.0 * (top_hz / 60.0).powf(b as f32 / (BANDS - 1) as f32);
+            [f * 0.85, f, (f * 1.18).min(max_side)].map(|freq| {
+                let w = 2.0 * std::f32::consts::PI * freq.min(max_side) / rate;
                 2.0 * w.cos()
             })
         });

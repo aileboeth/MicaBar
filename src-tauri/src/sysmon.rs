@@ -185,6 +185,7 @@ pub struct Monitor {
     prev_at: Option<Instant>,
     gpu: Option<Gpu>,
     gpu_tried: bool,
+    gpu_luid_misses: u32,
     /// (name, dedicated_vram_bytes, lowercase_luid_tag)
     adapter: Option<(String, u64, String)>,
     last_used: Option<Instant>,
@@ -356,6 +357,7 @@ impl Monitor {
             prev_at: None,
             gpu: None,
             gpu_tried: false,
+            gpu_luid_misses: 0,
             adapter: None,
             last_used: None,
             cached_sample: None,
@@ -377,6 +379,8 @@ impl Monitor {
             self.prev_at = None;
             self.gpu = None;
             self.gpu_tried = false;
+            self.gpu_luid_misses = 0;
+            self.adapter = None;
             self.cached_sample = None;
         }
         self.last_used = Some(Instant::now());
@@ -426,12 +430,15 @@ impl Monitor {
             s.gpu_name = Some(name.clone());
             s.vram_total = (*total > 0).then_some(*total);
         }
+        let mut need_gpu_refresh = false;
+        let mut need_gpu_reopen = false;
         if let Some(g) = &mut self.gpu {
             if !g.primed {
                 // open_gpu() just performed the baseline PdhCollectQueryData; don't double-collect <1ms later.
                 g.primed = true;
                 if !g.memory.is_null() {
                     let mem_items = counter_items(g.memory);
+                    let any_luid_mem = mem_items.iter().any(|(n, _)| n.to_ascii_lowercase().contains("luid_"));
                     let mut used = 0.0f64;
                     let mut matched = false;
                     if let Some(ref luid) = luid_filter {
@@ -442,16 +449,19 @@ impl Monitor {
                             }
                         }
                     }
-                    if !matched {
+                    if !matched && (luid_filter.is_none() || !any_luid_mem) {
                         used = mem_items.into_iter().map(|(_, v)| v).fold(0.0, f64::max);
                     }
-                    if used > 0.0 {
-                        s.vram_used = Some(used as u64);
+                    if used > 0.0 || matched {
+                        s.vram_used = Some(used.max(0.0) as u64);
+                    } else if luid_filter.is_some() && any_luid_mem {
+                        s.vram_used = Some(0);
                     }
                 }
             } else if unsafe { PdhCollectQueryData(g.query) } == 0 {
                 // "pid_1234_luid_0x00000000_0x0000D1F2_phys_0_eng_3_engtype_3D": sum each engine on main_adapter
                 let eng_items = counter_items(g.engine);
+                let any_luid_eng = eng_items.iter().any(|(n, _)| n.to_ascii_lowercase().contains("luid_"));
                 let mut engines: HashMap<String, f64> = HashMap::new();
                 let mut matched_luid = false;
                 if let Some(ref luid) = luid_filter {
@@ -465,19 +475,27 @@ impl Monitor {
                     }
                 }
                 if !matched_luid {
-                    for (name, v) in eng_items {
-                        let lower = name.to_ascii_lowercase();
-                        let key = lower.find("luid_").map(|i| lower[i..].to_string()).unwrap_or(lower);
-                        *engines.entry(key).or_default() += v;
+                    if luid_filter.is_some() && any_luid_eng {
+                        // PDH has LUID-tagged counters for other adapters (e.g. iGPU) but none
+                        // for the selected dGPU (sleeping / idle): report 0% instead of iGPU load.
+                        s.gpu = Some(0.0);
+                    } else {
+                        for (name, v) in eng_items {
+                            let lower = name.to_ascii_lowercase();
+                            let key = lower.find("luid_").map(|i| lower[i..].to_string()).unwrap_or(lower);
+                            *engines.entry(key).or_default() += v;
+                        }
                     }
                 }
                 if !engines.is_empty() {
                     s.gpu = Some(engines.values().cloned().fold(0.0, f64::max).clamp(0.0, 100.0));
                 }
+                let mut matched_mem = false;
+                let mut any_luid_mem = false;
                 if !g.memory.is_null() {
                     let mem_items = counter_items(g.memory);
+                    any_luid_mem = mem_items.iter().any(|(n, _)| n.to_ascii_lowercase().contains("luid_"));
                     let mut used = 0.0f64;
-                    let mut matched_mem = false;
                     if let Some(ref luid) = luid_filter {
                         for (name, v) in &mem_items {
                             if name.to_ascii_lowercase().contains(luid) {
@@ -486,13 +504,43 @@ impl Monitor {
                             }
                         }
                     }
-                    if !matched_mem {
+                    if !matched_mem && (luid_filter.is_none() || !any_luid_mem) {
                         used = mem_items.into_iter().map(|(_, v)| v).fold(0.0, f64::max);
                     }
-                    if used > 0.0 {
-                        s.vram_used = Some(used as u64);
+                    if used > 0.0 || matched_mem {
+                        s.vram_used = Some(used.max(0.0) as u64);
+                    } else if luid_filter.is_some() && any_luid_mem {
+                        s.vram_used = Some(0);
                     }
                 }
+                if matched_luid || matched_mem {
+                    self.gpu_luid_misses = 0;
+                } else if luid_filter.is_some() && (any_luid_eng || any_luid_mem) {
+                    self.gpu_luid_misses = self.gpu_luid_misses.saturating_add(1);
+                    if self.gpu_luid_misses >= 5 {
+                        self.gpu_luid_misses = 0;
+                        need_gpu_refresh = true;
+                    }
+                }
+            } else {
+                // PDH collect error (e.g. GPU driver TDR/reset): reopen query after 3 misses.
+                self.gpu_luid_misses = self.gpu_luid_misses.saturating_add(1);
+                if self.gpu_luid_misses >= 3 {
+                    self.gpu_luid_misses = 0;
+                    need_gpu_reopen = true;
+                }
+            }
+        }
+        if need_gpu_reopen {
+            self.adapter = None;
+            self.gpu = None;
+            self.gpu_tried = false;
+        } else if need_gpu_refresh {
+            let next_adapter = main_adapter();
+            let changed = next_adapter.as_ref().map(|a| &a.2) != self.adapter.as_ref().map(|a| &a.2);
+            self.adapter = next_adapter;
+            if changed {
+                self.gpu = open_gpu();
             }
         }
 
@@ -582,6 +630,7 @@ impl Monitor {
         let mut kill: HashMap<String, Vec<(u32, String, u64)>> = HashMap::new();
         let mut all: Vec<AppUse> = Vec::with_capacity(groups.len());
         for ((exe_lower, disp), (mut app, targets)) in groups {
+            app.cpu = app.cpu.clamp(0.0, 100.0);
             if display_counts.get(&disp).copied().unwrap_or(0) > 1 {
                 app.name = format!("{disp} ({exe_lower})");
             }

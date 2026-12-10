@@ -616,13 +616,31 @@ fn netsh(args: &[String]) -> Result<String, String> {
     }
 }
 
-pub fn rule_name(exe: &str) -> String {
-    format!("MicaBar 禁止直连 - {exe}")
+pub(crate) fn path_hash8(path: &str) -> String {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in path.trim().replace('/', "\\").to_ascii_lowercase().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
+pub fn rule_name_for(path: &str, exe: &str) -> String {
+    format!("MicaBar 禁止直连 - {exe} [{}]", path_hash8(path))
 }
 
 pub fn block(path: &str, exe: &str) -> Result<String, String> {
-    let name = rule_name(exe);
-    let _ = unblock(&name, path);
+    let name = rule_name_for(path, exe);
+    // Delete only any existing rule for this exact (name, path) — never fall back to bare-name
+    // deletion inside `block()`, which would silently unblock another app sharing the exe basename.
+    let _ = netsh(&[
+        "advfirewall".into(),
+        "firewall".into(),
+        "delete".into(),
+        "rule".into(),
+        format!("name={name}"),
+        format!("program={path}"),
+    ]);
     netsh(&[
         "advfirewall".into(),
         "firewall".into(),
@@ -653,14 +671,21 @@ pub fn unblock(name: &str, path: &str) -> Result<(), String> {
     if r.is_ok() {
         return Ok(());
     }
-    let r2 = netsh(&[
-        "advfirewall".into(),
-        "firewall".into(),
-        "delete".into(),
-        "rule".into(),
-        format!("name={name}"),
-    ]);
-    if r2.is_ok() || !firewall_rule_exists(name) {
+    // Only fall back to name-only deletion for path-hashed unique rule names (never bare exe names).
+    let is_unique = name.ends_with(']') && name.contains(" [");
+    if is_unique {
+        let r2 = netsh(&[
+            "advfirewall".into(),
+            "firewall".into(),
+            "delete".into(),
+            "rule".into(),
+            format!("name={name}"),
+        ]);
+        if r2.is_ok() {
+            return Ok(());
+        }
+    }
+    if !firewall_rule_exists(name) {
         Ok(())
     } else {
         r.map(|_| ())

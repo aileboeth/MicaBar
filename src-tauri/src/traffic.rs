@@ -20,10 +20,22 @@ pub struct AppTraffic {
 }
 
 #[derive(Default)]
+struct PendingDay {
+    date: String,
+    apps: HashMap<String, AppTraffic>,
+    load_failed: bool,
+}
+
+#[derive(Default)]
 pub struct Book {
     date: String,
     apps: HashMap<String, AppTraffic>,
     dirty: bool,
+    /// True when the existing on-disk file for `self.date` could not be loaded (e.g. sharing lock
+    /// or corrupt JSON); we must never blindly overwrite it with a partial in-memory map.
+    load_failed: bool,
+    /// Unflushed prior days preserved if midnight rollover flush failed.
+    pending_flush: Vec<PendingDay>,
 }
 
 fn dir() -> PathBuf {
@@ -57,18 +69,22 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Local date `days_ago` days before today, "YYYY-MM-DD".
-pub fn local_date(days_ago: i64) -> String {
+fn today_civil_day() -> i64 {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let mut l: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut l) };
-    if days_ago == 0 {
-        return format!("{:04}-{:02}-{:02}", l.wYear, l.wMonth, l.wDay);
-    }
-    let z = days_from_civil(l.wYear as i64, l.wMonth as i64, l.wDay as i64) - days_ago;
+    days_from_civil(l.wYear as i64, l.wMonth as i64, l.wDay as i64)
+}
+
+fn date_from_day(z: i64) -> String {
     let (y, m, d) = civil_from_days(z);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Local date `days_ago` days before today, "YYYY-MM-DD".
+pub fn local_date(days_ago: i64) -> String {
+    date_from_day(today_civil_day() - days_ago)
 }
 
 fn day_cache() -> &'static Mutex<HashMap<String, HashMap<String, AppTraffic>>> {
@@ -76,25 +92,84 @@ fn day_cache() -> &'static Mutex<HashMap<String, HashMap<String, AppTraffic>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load(date: &str) -> HashMap<String, AppTraffic> {
-    std::fs::read_to_string(dir().join(format!("{date}.json")))
-        .ok()
-        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+enum LoadErr {
+    Io(std::io::Error),
+    Parse(String),
+}
+
+fn load_result(date: &str) -> Result<HashMap<String, AppTraffic>, LoadErr> {
+    let path = dir().join(format!("{date}.json"));
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::read_to_string(&path) {
+            Ok(t) => {
+                return serde_json::from_str::<HashMap<String, AppTraffic>>(t.trim_start_matches('\u{feff}'))
+                    .map_err(|e| LoadErr::Parse(e.to_string()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => {
+                let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(32) | Some(33));
+                last_err = Some(e);
+                if transient && attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(LoadErr::Io(last_err.unwrap()))
+}
+
+fn merge_apps(dst: &mut HashMap<String, AppTraffic>, delta: &HashMap<String, AppTraffic>) {
+    for (k, a) in delta {
+        let e = dst.entry(k.clone()).or_default();
+        if e.name.is_empty() {
+            e.name = a.name.clone();
+        }
+        if e.path.is_none() {
+            e.path = a.path.clone();
+        }
+        e.pu += a.pu;
+        e.pd += a.pd;
+        e.du += a.du;
+        e.dd += a.dd;
+    }
+}
+
+fn backup_corrupt(date: &str) {
+    let src = dir().join(format!("{date}.json"));
+    let dst = dir().join(format!("{date}.corrupt-{}.json", crate::now_ms()));
+    if std::fs::rename(&src, &dst).is_err() {
+        let _ = std::fs::copy(&src, &dst);
+    }
 }
 
 /// Loads an immutable past day's traffic, caching parsed JSON in memory.
+/// Failed reads are never cached so a transient lock recovers on the next query.
 fn load_past(date: &str) -> HashMap<String, AppTraffic> {
     if let Some(cached) = day_cache().lock().unwrap().get(date).cloned() {
         return cached;
     }
-    let data = load(date);
-    let mut c = day_cache().lock().unwrap();
-    if c.len() > 64 {
-        c.clear();
+    match load_result(date) {
+        Ok(data) => {
+            let mut c = day_cache().lock().unwrap();
+            if c.len() > 64 {
+                c.clear();
+            }
+            c.insert(date.to_string(), data.clone());
+            data
+        }
+        Err(LoadErr::Io(e)) => {
+            crate::log(format!("traffic: failed to read {date}.json: {e}"));
+            HashMap::new()
+        }
+        Err(LoadErr::Parse(e)) => {
+            crate::log(format!("traffic: corrupt {date}.json: {e}"));
+            HashMap::new()
+        }
     }
-    c.insert(date.to_string(), data.clone());
-    data
 }
 
 /// Records are kept for today plus this many days before it; older day files are removed.
@@ -117,11 +192,61 @@ fn prune() {
 }
 
 impl Book {
+    fn load_for_day(date: &str) -> (HashMap<String, AppTraffic>, bool) {
+        match load_result(date) {
+            Ok(apps) => (apps, false),
+            Err(LoadErr::Io(e)) => {
+                crate::log(format!("traffic: failed to load {date}.json (will retry before write): {e}"));
+                (HashMap::new(), true)
+            }
+            Err(LoadErr::Parse(e)) => {
+                crate::log(format!("traffic: corrupt {date}.json (backing up before rewrite): {e}"));
+                backup_corrupt(date);
+                (HashMap::new(), false)
+            }
+        }
+    }
+
+    fn write_day(date: &str, apps: &mut HashMap<String, AppTraffic>, load_failed: &mut bool) -> bool {
+        if *load_failed {
+            match load_result(date) {
+                Ok(mut on_disk) => {
+                    merge_apps(&mut on_disk, apps);
+                    *apps = on_disk;
+                    *load_failed = false;
+                }
+                Err(LoadErr::Parse(e)) => {
+                    crate::log(format!("traffic: corrupt {date}.json on retry (backing up): {e}"));
+                    backup_corrupt(date);
+                    *load_failed = false;
+                }
+                Err(LoadErr::Io(e)) => {
+                    crate::log(format!("traffic: skipping overwrite of unreadable {date}.json: {e}"));
+                    return false;
+                }
+            }
+        }
+        let Ok(t) = serde_json::to_string(apps) else {
+            return false;
+        };
+        let path = dir().join(format!("{date}.json"));
+        match crate::settings::atomic_write(&path, t.as_bytes()) {
+            Ok(()) => {
+                day_cache().lock().unwrap().remove(date);
+                true
+            }
+            Err(e) => {
+                crate::log(format!("traffic: flush {date}.json failed: {e}"));
+                false
+            }
+        }
+    }
+
     pub fn new() -> Book {
         prune();
         let date = local_date(0);
-        let apps = load(&date);
-        Book { date, apps, dirty: false }
+        let (apps, load_failed) = Self::load_for_day(&date);
+        Book { date, apps, dirty: false, load_failed, pending_flush: Vec::new() }
     }
 
     /// Adds one tick of bytes for an app.
@@ -129,8 +254,26 @@ impl Book {
         let today = local_date(0);
         if today != self.date {
             self.flush();
+            if self.dirty {
+                let prev = PendingDay {
+                    date: self.date.clone(),
+                    apps: std::mem::take(&mut self.apps),
+                    load_failed: self.load_failed,
+                };
+                if let Some(existing) = self.pending_flush.iter_mut().find(|p| p.date == prev.date) {
+                    merge_apps(&mut existing.apps, &prev.apps);
+                    existing.load_failed |= prev.load_failed;
+                } else {
+                    if self.pending_flush.len() >= 7 {
+                        self.pending_flush.remove(0);
+                    }
+                    self.pending_flush.push(prev);
+                }
+            }
             self.date = today.clone();
-            self.apps = load(&today);
+            let (apps, load_failed) = Self::load_for_day(&today);
+            self.apps = apps;
+            self.load_failed = load_failed;
             self.dirty = false;
             prune();
         }
@@ -150,20 +293,29 @@ impl Book {
     }
 
     pub fn flush(&mut self) {
+        if !self.pending_flush.is_empty() {
+            let mut still = Vec::new();
+            for mut p in std::mem::take(&mut self.pending_flush) {
+                if !Self::write_day(&p.date, &mut p.apps, &mut p.load_failed) {
+                    still.push(p);
+                }
+            }
+            self.pending_flush = still;
+        }
         if !self.dirty {
             return;
         }
-        if let Ok(t) = serde_json::to_string(&self.apps) {
-            let path = dir().join(format!("{}.json", self.date));
-            if crate::settings::atomic_write(&path, t.as_bytes()).is_ok() {
-                day_cache().lock().unwrap().remove(&self.date);
-                self.dirty = false;
-            }
+        if Self::write_day(&self.date, &mut self.apps, &mut self.load_failed) {
+            self.dirty = false;
         }
     }
 
     pub fn today(&self) -> (String, HashMap<String, AppTraffic>) {
         (self.date.clone(), self.apps.clone())
+    }
+
+    fn pending_for(&self, date: &str) -> Option<HashMap<String, AppTraffic>> {
+        self.pending_flush.iter().find(|p| p.date == date).map(|p| p.apps.clone())
     }
 }
 
@@ -171,9 +323,16 @@ impl Book {
 pub fn all_programs(book: &Book) -> Vec<(String, String)> {
     let mut seen: HashMap<String, (String, String)> = HashMap::new();
     let (today, today_apps) = book.today();
+    let base_day = today_civil_day();
     for ago in 0..=KEEP_DAYS {
-        let date = local_date(ago);
-        let data = if date == today { today_apps.clone() } else { load_past(&date) };
+        let date = date_from_day(base_day - ago);
+        let data = if date == today {
+            today_apps.clone()
+        } else if let Some(p) = book.pending_for(&date) {
+            p
+        } else {
+            load_past(&date)
+        };
         for a in data.into_values() {
             if let Some(p) = a.path {
                 seen.entry(p.to_lowercase()).or_insert((a.name, p));
@@ -212,11 +371,18 @@ pub struct Report {
 /// (or over the one day `focus`, "YYYY-MM-DD", when given).
 pub fn report(book: &Book, n: i64, focus: Option<&str>) -> Report {
     let (today, today_apps) = book.today();
+    let base_day = today_civil_day();
     let mut days = Vec::new();
     let mut apps: HashMap<String, AppTraffic> = HashMap::new();
     for ago in (0..n).rev() {
-        let date = local_date(ago);
-        let data = if date == today { today_apps.clone() } else { load_past(&date) };
+        let date = date_from_day(base_day - ago);
+        let data = if date == today {
+            today_apps.clone()
+        } else if let Some(p) = book.pending_for(&date) {
+            p
+        } else {
+            load_past(&date)
+        };
         let mut d = DayTotal { date: date.clone(), ..Default::default() };
         let count = focus.map_or(true, |f| f == date);
         for (k, a) in data {
