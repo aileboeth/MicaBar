@@ -137,8 +137,10 @@ WebView 窗口只有收到鼠标输入后才重绘。两个窗口的 WebView2 �
 入场动画只在出现后的 0.5 秒里加（`liveEnter()`）。
 
 **AI 任务**：Claude Code、Codex、Antigravity 由 `aiwork.rs` 每 2 秒读一次状态，交给 `agents::sync_watched`。`agents.rs` 里
-按钩子 + transcript 跟踪的那套只给 Grok（自己的钩子文件；它也会执行 Claude Code 的钩子，字段是 `sessionId`，据此区分）
-和没有 `status` 字段的旧版 Claude Code 用；本机状态已经能读到的会话，钩子调用直接忽略，不会重复。
+按钩子 + transcript 跟踪的那套只给 Grok 用（自己的钩子文件；它也会执行 Claude Code 的钩子，字段是 `sessionId`，据此区分）；
+本机状态已经能读到的会话，钩子调用直接忽略，不会重复。以前版本写进 Claude Code / Codex 配置的钩子，启动时由
+`notify::drop_old_hooks` 移除（只动自己那几条，先备份一次）：MicaBar 没开或回得慢（`curl -m 2`）时，它们会在
+Claude Code 里显示「Stop hook failed」。
 
 **断网诊断**（`netdiag.rs`）：后台直连探测 = 119.29.29.29 / 223.5.5.5 的 HTTP 解析接口（纯 IP，绕开 DNS；要求返回 HTTP
 状态行，TUN 下内核先握手也骗不过），经代理探测 = 本地端口发 `generate_204`；系统代理指向本机端口但没人监听也算失败；这两种都不经过系统 DNS，

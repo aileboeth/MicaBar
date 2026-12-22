@@ -175,7 +175,7 @@ Clash Party / Mihomo Party를 처음 감지하면 아일랜드에서 켜기를 �
 - Windows 알림을 쓰는 앱(WhatsApp, Teams, Slack, Discord, Signal, Zoom, LINE 등)은 각자의 이름과 아이콘으로 표시됩니다. 같은 메시지가 작업 표시줄 깜박임과 알림으로 동시에 와도 하나로 셉니다.
 - 알림을 보낸 앱을 열면 읽은 것으로 처리되어 빨간 점이 사라집니다. 그 앱을 쓰는 중에 온 알림은 알리지 않습니다.
 - **AI 완료 알림**: Claude Code, Codex, Antigravity의 작업이 끝나거나 확인을 기다릴 때 알립니다(Codex는 완료만). 이 PC의 작업 상태를 읽을 뿐 각 도구의 설정은 바꾸지 않습니다.
-  Grok은 설정 → 알림에서 "연결"을 누르면 훅 파일 `~/.grok/hooks/micabar.json`을 추가해 `127.0.0.1:47900`에 알립니다(임의 토큰 포함). 이전 버전이 Claude Code / Codex에 추가한 훅은 같은 곳에서 제거할 수 있습니다.
+  Grok은 설정 → 알림에서 "연결"을 누르면 훅 파일 `~/.grok/hooks/micabar.json`을 추가해 `127.0.0.1:47900`에 알립니다(임의 토큰 포함). 이전 버전이 Claude Code / Codex에 추가한 훅은 시작할 때 자동으로 제거됩니다.
 
 ## 클립보드 기록
 

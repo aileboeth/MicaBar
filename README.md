@@ -231,7 +231,7 @@ Notifications come from three places, all read locally:
 - **AI done alerts**: when a Claude Code, Codex or Antigravity task finishes or waits for you (Codex: finishes only).
   Their task state is read on this PC and their config stays untouched. For Grok, "Connect" in Settings → Notifications
   adds the hook file `~/.grok/hooks/micabar.json`, which notifies `127.0.0.1:47900` (with a random token). Hooks that
-  earlier versions added to Claude Code / Codex can be removed in the same place.
+  earlier versions added to Claude Code / Codex are removed automatically at start.
 
 ## Clipboard history
 

@@ -169,7 +169,7 @@ Windows 上的「靈動島」式網路監視器。螢幕頂部一顆磨砂玻璃
 - **程式自己的彈窗 / 系統通知**：Telegram 關掉系統通知後會在右下角彈自己的小窗，MicaBar 看到小窗時讀一次它主視窗的會話列表（Windows 無障礙介面），找出新訊息數增加的會話；走 Windows 系統通知的程式從系統的通知資料庫讀取。勾選「接管彈窗」後，程式自己（或 Windows）的彈窗不再出現，只在島上提示。
 - 走 Windows 系統通知的程式（WhatsApp、Teams、Slack、Discord、Signal、Zoom、LINE 等）顯示它們自己的名字和圖示；同一條訊息既閃工作列又發通知時只算一條。
 - 開啟發通知的程式就算已讀，紅點自動消失；通知到達時你正在用這個程式，就不再提示。
-- **AI 完成提醒**：Claude Code、Codex、Antigravity 完成任務或等你確認時提醒（Codex 只有完成），直接讀取它們本機的任務狀態，不改它們的設定；Grok 在 設定 → 通知 裡點「接入」，會加一個鉤子檔案 `~/.grok/hooks/micabar.json`，通知本機 `127.0.0.1:47900`（帶隨機口令）。以前版本加的 Claude Code / Codex 鉤子可以在同一處移除。
+- **AI 完成提醒**：Claude Code、Codex、Antigravity 完成任務或等你確認時提醒（Codex 只有完成），直接讀取它們本機的任務狀態，不改它們的設定；Grok 在 設定 → 通知 裡點「接入」，會加一個鉤子檔案 `~/.grok/hooks/micabar.json`，通知本機 `127.0.0.1:47900`（帶隨機口令）。以前版本加的 Claude Code / Codex 鉤子，啟動時會自動移除。
 
 ## 剪貼簿歷史
 

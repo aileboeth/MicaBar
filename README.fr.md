@@ -248,7 +248,7 @@ Les notifications viennent de trois sources, toutes lues localement :
 - **Alertes de fin d’IA** : quand une tâche de Claude Code, Codex ou Antigravity se termine ou vous attend (Codex : fin
   seulement). Leur état est lu sur ce PC, leur configuration n’est pas modifiée. Pour Grok, « Connecter » dans Réglages →
   Notifications crée le fichier de hook `~/.grok/hooks/micabar.json`, qui prévient `127.0.0.1:47900` (avec un jeton aléatoire).
-  Les hooks ajoutés à Claude Code / Codex par d’anciennes versions se retirent au même endroit.
+  Les hooks ajoutés à Claude Code / Codex par d’anciennes versions sont retirés automatiquement au démarrage.
 
 ## Historique du presse-papiers
 

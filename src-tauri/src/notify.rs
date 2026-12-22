@@ -2317,6 +2317,7 @@ impl Drop for HandlerSlotGuard {
 
 fn ai_server() {
     let _ = token(); // created now, so the hook commands can be written any time
+    drop_old_hooks();
     sync_hook_endpoints();
 
     // Wake blocking accept() whenever settings `notify.port` changes so we rebind cleanly
@@ -3082,149 +3083,26 @@ fn hook_url(tool: &str, event: &str) -> String {
     format!("http://127.0.0.1:{}/n/{tool}/{event}?t={}", port(), token())
 }
 
-/// Events recognized when repairing existing hooks (keeps manually-added Stop hooks working).
-const CLAUDE_EVENTS: [(&str, &str); 3] = [
-    ("UserPromptSubmit", "prompt"),
-    ("Stop", "stop"),
-    ("Notification", "notify"),
-];
-
 static HOOK_EDIT_LOCK: Mutex<()> = Mutex::new(());
 
 fn is_ours(cmd: &str, tool: &str) -> bool {
     cmd.contains("127.0.0.1:") && cmd.contains(&format!("/n/{tool}/"))
 }
 
-fn claude_event_seg(event_key: &str) -> Option<&'static str> {
-    CLAUDE_EVENTS.iter().find(|(k, _)| *k == event_key).map(|(_, seg)| *seg)
-}
-
-fn upgrade_claude_cmd_with(orig: &str, event_key: &str, cur_port: u16, cur_tok: &str) -> String {
-    let mut next = orig.to_string();
-    if next.contains("--data-binary '@-'") {
-        next = next.replace("--data-binary '@-'", "--data-binary \"@-\"");
-    }
-    if next.contains("--data-binary @-") {
-        next = next.replace("--data-binary @-", "--data-binary \"@-\"");
-    }
-    if !next.contains("Expect:") && next.contains("--data-binary") {
-        next = next.replace("--data-binary", "-H \"Expect:\" --data-binary");
-    }
-    // Keep the endpoint URL in sync with the current port & token without touching removed events
-    if let Some(u_start) = next.find("http://127.0.0.1:") {
-        let rest = &next[u_start..];
-        let u_len = rest
-            .find(|c: char| matches!(c, '"' | '\'' | ' ' | '\t'))
-            .unwrap_or(rest.len());
-        let old_url = &rest[..u_len];
-        let seg = old_url
-            .split_once("/n/claude/")
-            .and_then(|(_, tail)| tail.split(['?', '"', '\'', ' ']).next())
-            .filter(|s| !s.is_empty())
-            .or_else(|| claude_event_seg(event_key));
-        if let Some(seg) = seg {
-            let want_url = format!("http://127.0.0.1:{cur_port}/n/claude/{seg}?t={cur_tok}");
-            let double_quoted = u_start > 0
-                && next.as_bytes()[u_start - 1] == b'"'
-                && next.as_bytes().get(u_start + u_len) == Some(&b'"');
-            let single_quoted = u_start > 0
-                && next.as_bytes()[u_start - 1] == b'\''
-                && next.as_bytes().get(u_start + u_len) == Some(&b'\'');
-            if double_quoted {
-                if old_url != want_url {
-                    next.replace_range(u_start..u_start + u_len, &want_url);
-                }
-            } else if single_quoted {
-                // Replace surrounding single quotes with double quotes (avoid producing '"http://..."')
-                next.replace_range(u_start - 1..=u_start + u_len, &format!("\"{want_url}\""));
-            } else {
-                next.replace_range(u_start..u_start + u_len, &format!("\"{want_url}\""));
-            }
+/// Earlier versions put hooks into Claude Code's and Codex's config. Nothing needs them any more, and
+/// they show up there as failed hooks whenever MicaBar isn't running or answers late, so they go at
+/// start. Everything else in those files stays.
+fn drop_old_hooks() {
+    for h in hooks_status().into_iter().filter(|h| h.installed && !h.needed) {
+        if let Err(e) = set_hook(&h.tool, false) {
+            log(format!("notify: removing the old {} hook failed: {e}", h.name));
         }
     }
-    next
 }
 
-/// Repairs earlier MicaBar hooks in place (at start and when `notify.port` changes): quotes `@-`
-/// for PowerShell, adds `-H "Expect:"` so >1KB payloads never wait for 100-continue, and refreshes
-/// the port/token on already-installed hooks. Hooks the user intentionally removed (e.g. `Stop`)
-/// stay removed.
-fn repair_claude_hooks() {
-    let p = claude_settings();
-    let Ok(text) = std::fs::read_to_string(&p) else { return };
-    let Ok(mut v) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { return };
-    let cur_port = port();
-    let cur_tok = token();
-    let mut fixed = 0;
-    if let Some(o) = v.get_mut("hooks").and_then(|h| h.as_object_mut()) {
-        for (ev_key, val) in o.iter_mut() {
-            let Some(groups) = val.as_array_mut() else { continue };
-            for g in groups {
-                for x in g.get_mut("hooks").and_then(|h| h.as_array_mut()).into_iter().flatten() {
-                    let Some(orig) = x.get("command").and_then(|c| c.as_str()).map(str::to_string) else {
-                        continue;
-                    };
-                    if !is_ours(&orig, "claude") {
-                        continue;
-                    }
-                    let next = upgrade_claude_cmd_with(&orig, ev_key, cur_port, &cur_tok);
-                    if next != orig {
-                        x["command"] = Value::String(next);
-                        fixed += 1;
-                    }
-                }
-            }
-        }
-    }
-    if fixed == 0 {
-        return;
-    }
-    backup_once(&p);
-    match serde_json::to_string_pretty(&v)
-        .map_err(|e| e.to_string())
-        .and_then(|out| settings::atomic_write(&p, (out + "\n").as_bytes()).map_err(|e| e.to_string()))
-    {
-        Ok(()) => log(format!("notify: {fixed} Claude Code hook(s) upgraded")),
-        Err(e) => log(format!("notify: fixing Claude Code hooks failed: {e}")),
-    }
-}
-
-fn repair_codex_hook() {
-    let p = codex_config();
-    let Ok(raw_text) = std::fs::read_to_string(&p) else { return };
-    let has_bom = raw_text.starts_with('\u{feff}');
-    let clean_text = raw_text.trim_start_matches('\u{feff}');
-    let Some((start_idx, end_idx, span)) = codex_notify_span(clean_text) else { return };
-    if !is_ours(&span, "codex") {
-        return;
-    }
-    let want_line = format!(
-        "notify = [\"curl.exe\", \"-s\", \"-m\", \"2\", \"-o\", \"NUL\", \"-H\", \"Expect:\", \"{}\", \"--data-binary\"]",
-        hook_url("codex", "done")
-    );
-    if span.trim() == want_line {
-        return;
-    }
-    backup_once(&p);
-    let mut lines: Vec<String> = clean_text.lines().map(str::to_string).collect();
-    lines.splice(start_idx..=end_idx, std::iter::once(want_line));
-    let mut out = String::new();
-    if has_bom {
-        out.push('\u{feff}');
-    }
-    out.push_str(&lines.join("\n"));
-    out.push('\n');
-    match settings::atomic_write(&p, out.as_bytes()) {
-        Ok(()) => log("notify: Codex notify hook upgraded"),
-        Err(e) => log(format!("notify: fixing Codex hook failed: {e}")),
-    }
-}
-
-/// Refreshes already-installed Claude Code / Codex hook endpoints when `notify.port` changes.
+/// Points Grok's hook at the current port and token (at start and when `notify.port` changes).
 pub fn sync_hook_endpoints() {
     let _g = HOOK_EDIT_LOCK.lock().unwrap();
-    repair_claude_hooks();
-    repair_codex_hook();
     if grok_installed() {
         if let Err(e) = write_grok_hooks() {
             log(format!("notify: refreshing Grok's hook failed: {e}"));
@@ -3577,6 +3455,17 @@ mod tests {
 
         set_hook("grok", true).unwrap();
         assert_eq!(names(hooks_status()), [("grok".into(), true, true)]);
+
+        // at start the old ones go by themselves, Grok's stays; a second start changes nothing
+        std::fs::write(claude_settings(), before.to_string()).unwrap();
+        std::fs::write(codex_config(), toml.replace("[\"other.exe\"]", "[\n  \"curl.exe\",\n  \"http://127.0.0.1:47900/n/codex/done?t=x\",\n]")).unwrap();
+        for _ in 0..2 {
+            drop_old_hooks();
+            let now: Value = serde_json::from_str(&std::fs::read_to_string(claude_settings()).unwrap()).unwrap();
+            assert_eq!(now, after);
+            assert_eq!(std::fs::read_to_string(codex_config()).unwrap(), "model = \"x\"\n[a]\nb = 1\n");
+            assert_eq!(names(hooks_status()), [("grok".into(), true, true)]);
+        }
         set_hook("grok", false).unwrap();
         assert!(!grok_hooks().exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -3587,17 +3476,5 @@ mod tests {
         assert_eq!(hook_tool("claude", &json!({ "sessionId": "x", "hookEventName": "Stop" })), "grok");
         assert_eq!(hook_tool("claude", &json!({ "session_id": "x" })), "claude");
         assert_eq!(hook_tool("codex", &json!({ "sessionId": "x" })), "codex");
-    }
-
-    #[test]
-    fn upgrades_claude_cmd_ps_safe_and_port() {
-        let old = "curl.exe -s -m 2 -o NUL --data-binary @- http://127.0.0.1:47900/n/claude/prompt?t=oldtok";
-        let up = upgrade_claude_cmd_with(old, "UserPromptSubmit", 47901, "newtok");
-        assert_eq!(
-            up,
-            "curl.exe -s -m 2 -o NUL -H \"Expect:\" --data-binary \"@-\" \"http://127.0.0.1:47901/n/claude/prompt?t=newtok\""
-        );
-        // Idempotent once upgraded
-        assert_eq!(upgrade_claude_cmd_with(&up, "UserPromptSubmit", 47901, "newtok"), up);
     }
 }

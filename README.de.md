@@ -245,7 +245,7 @@ Benachrichtigungen kommen aus drei Quellen, alle lokal gelesen:
 - **KI-Fertig-Meldungen**: wenn eine Aufgabe in Claude Code, Codex oder Antigravity fertig ist oder auf dich wartet (Codex:
   nur fertig). Ihr Status wird auf diesem PC gelesen, ihre Konfiguration bleibt unverändert. Für Grok legt „Verbinden“ unter
   Einstellungen → Benachrichtigungen die Hook-Datei `~/.grok/hooks/micabar.json` an, die `127.0.0.1:47900` benachrichtigt (mit zufälligem
-  Token). Hooks früherer Versionen in Claude Code / Codex lassen sich dort entfernen.
+  Token). Hooks früherer Versionen in Claude Code / Codex werden beim Start automatisch entfernt.
 
 ## Zwischenablage-Verlauf
 
