@@ -15,7 +15,7 @@ cada conexión y por qué nodo de proxy, y decide ahí mismo si va por el proxy 
   del nodo se turnan; qué rota y a qué ritmo es configurable.
 - **Cuota de IA**: uso de la suscripción (ventanas de 5 horas / semanal…) y hora de restablecimiento de Claude Code,
   Codex, Antigravity y Grok, cada anillo con la marca de su herramienta.
-- **Tareas de IA en curso**: mientras Claude Code trabaja, el inicio de la cápsula muestra el proyecto y el tiempo; se
+- **Tareas de IA en curso**: mientras Claude Code, Codex, Antigravity o Grok trabaja, el inicio de la cápsula muestra el proyecto y el tiempo; se
   vuelve naranja cuando espera tu aprobación. También arriba de la isla abierta; un clic trae su terminal al frente.
   Interrumpir con Esc o cerrar el terminal lo quita.
 - **Diagnóstico de red**: un sondeo ligero cada 10 s; dos fallos seguidos lanzan una comprobación completa de la cadena
@@ -87,8 +87,8 @@ quieras en Ajustes → Acerca de → «Repetir tutorial».
 - En el modo «Al pasar el ratón» la cápsula contraída nunca bloquea los clics: mientras el ratón está encima se vuelve
   transparente para que veas la pestaña que tapa, y el clic va a la ventana de debajo.
 - **Modo atravesar**: el ratón no toca la isla en absoluto y solo el atajo la abre; útil si nunca quieres darle sin querer.
-- Mientras una app a pantalla completa (juego, vídeo) está delante, la cápsula sigue visible pero nunca se expande sola
-  ni bloquea clics; también se puede ocultar por completo.
+- Mientras una app a pantalla completa (juego, vídeo) está delante, la cápsula sigue visible y no bloquea clics; se abre al
+  pasar el ratón (no mientras el juego oculta el cursor). También puede no expandirse sola u ocultarse por completo.
 - Opcional «Reducir a la barra indicadora con una ventana maximizada»: mientras una ventana maximizada está delante,
   la cápsula se vuelve una línea fina y vuelve al cambiar de ventana.
 
@@ -174,7 +174,7 @@ barras al ritmo de la música y anterior / reproducir-pausar / siguiente.
 
 - Lo que muestra la cápsula (IP de salida, velocidad, anillos de cuota de IA, reloj, CPU / memoria…) se marca y reordena
   en Ajustes → Aspecto contraído → «Contenido»; lo que no cabe se une en la última casilla y se turna.
-- Si no hay conexión, cambió el proxy del sistema, o Claude Code está trabajando o esperando tu aprobación, el aviso
+- Si no hay conexión, cambió el proxy del sistema, o una herramienta de IA está trabajando o esperando tu aprobación, el aviso
   correspondiente aparece al inicio de la cápsula; haz clic para abrir el diagnóstico o ir a ese terminal.
 - Los cambios de IP de salida, un nodo que no responde o se vuelve lento y los picos de tráfico aparecen brevemente 5
   segundos en la cápsula (interruptores y umbrales en Ajustes → Red → «Avisos breves»).
@@ -237,9 +237,10 @@ Las notificaciones vienen de tres sitios, todos leídos en local:
 - Las apps con notificaciones de Windows (WhatsApp, Teams, Slack, Discord, Signal, Zoom, LINE…) aparecen con su nombre e
   icono; un mensaje que parpadea en la barra de tareas y además lanza una notificación cuenta una sola vez.
 - Abrir la app marca sus notificaciones como leídas y quita el punto rojo; una que llega mientras usas esa app no se anuncia.
-- **Avisos de IA al terminar**: «Conectar» en Ajustes → Notificaciones añade un hook en `~/.claude/settings.json` de
-  Claude Code o `~/.codex/config.toml` de Codex (con copia previa, se quita con un clic); cuando una tarea termina o
-  necesita aprobación, avisa a `127.0.0.1:47900` con `curl` (con un token aleatorio).
+- **Avisos de IA al terminar**: cuando una tarea de Claude Code, Codex o Antigravity termina o te espera (Codex: solo al
+  terminar). Su estado se lee en este PC y su configuración no se toca. Para Grok, «Conectar» en Ajustes → Notificaciones
+  crea el archivo de hook `~/.grok/hooks/micabar.json`, que avisa a `127.0.0.1:47900` (con un token aleatorio). Los hooks que
+  versiones anteriores añadieron a Claude Code / Codex se quitan en el mismo sitio.
 
 ## Historial del portapapeles
 
@@ -276,7 +277,7 @@ Todas las estadísticas (conexiones, tráfico, reglas, alertas) se quedan en est
 | Latencia de nodos | la mide el núcleo mihomo contra `www.gstatic.com/generate_204` | cada 15–60 s (perfil de recursos) |
 | Lista gfw | cdn.jsdelivr.net / raw.githubusercontent.com (Loyalsoldier/v2ray-rules-dat) | a diario, si está activada |
 | Buscar actualizaciones | latest.json de github.com/aileboeth/MicaBar | a diario, si está activado |
-| Cuota de IA | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), el servidor de lenguaje local de Antigravity | cada 10 min (configurable), si está activada; siempre por el puerto local del cliente de proxy, nunca en directo (sin puerto no hay consulta) |
+| Cuota de IA | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), el servidor de lenguaje local de Antigravity | cada 10 min (configurable) con la herramienta abierta, si no cada hora; siempre por el puerto local del cliente de proxy, nunca en directo (sin puerto no hay consulta) |
 | Diagnóstico de red | directo: las API HTTP de resolución de 119.29.29.29 / 223.5.5.5 (consultando qq.com); por el proxy: `www.gstatic.com/generate_204`; DNS: una consulta nueva de www.baidu.com por el DNS del sistema; la comprobación completa también hace ping al router | si está activado: una petición pequeña cada 10 s (directo), cada 30 s por el proxy y al DNS; la comprobación completa solo cuando fallan |
 
 País / ASN se consultan en las bases de datos sin conexión que trae el cliente de proxy (`country.mmdb`, `ASN.mmdb`); las

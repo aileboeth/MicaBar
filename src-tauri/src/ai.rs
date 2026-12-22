@@ -33,7 +33,8 @@ pub struct Quota {
     pub name: String,
     pub plan: Option<String>,
     pub windows: Vec<Window>,
-    /// ok | stale (last good values, latest query failed) | absent (not installed / signed in) | error
+    /// ok | stale (last good values, latest query failed) | closed (last good values, the tool isn't
+    /// running) | absent (not installed / signed in) | error
     pub status: String,
     pub message: Option<String>,
     /// where the numbers came from (shown as a hint)
@@ -50,12 +51,13 @@ pub const TOOLS: [(&str, &str); 4] = [
     ("grok", "Grok"),
 ];
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()))
 }
 
-/// Error markers: "soon:" = never reached the service (look again in a minute); NO_PROXY is
-/// replaced by its sentence before it is shown.
+/// Error markers: "closed:" = the tool isn't running (its last numbers stay); "soon:" = never
+/// reached the service (look again in a minute); NO_PROXY is replaced by its sentence before it is
+/// shown.
 pub const NO_PROXY: &str = "soon:noproxy";
 fn no_proxy_text() -> String {
     crate::i18n::t("连不上：没找到代理软件的本地端口，额度只经代理查询，不会直连（代理软件开着就会自动接上，也可以在设置 → AI 额度里填端口）")
@@ -269,10 +271,8 @@ fn http_err(tool: &str, status: reqwest::StatusCode, body: &str, retry: Option<u
         return format!("429:{}", retry.unwrap_or(0));
     }
     match status.as_u16() {
-        401 | 403 => format!(
-            "soon:{}",
-            crate::tr!("{0} 的登录已失效，打开 {1} 用一下就会自动续期", tool, tool)
-        ),
+        // the service did answer: ask again at the normal pace, not every minute
+        401 | 403 => crate::tr!("{0} 的登录已失效，打开 {1} 用一下就会自动续期", tool, tool),
         _ => crate::tr!("{0} 返回 {1}：{2}", tool, status.as_u16(), body.chars().take(80).collect::<String>()),
     }
 }
@@ -283,13 +283,24 @@ fn mark_sent(tool: &str) {
 
 // ---------- Claude Code ----------
 
-async fn claude(proxy: Option<u16>) -> Result<Quota, String> {
-    let dir = std::env::var("CLAUDE_CONFIG_DIR")
+pub(crate) fn claude_home() -> PathBuf {
+    std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".claude"));
-    let text = std::fs::read_to_string(dir.join(".credentials.json"))
+        .unwrap_or_else(|| home().join(".claude"))
+}
+
+pub(crate) fn grok_home() -> PathBuf {
+    std::env::var("GROK_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".grok"))
+}
+
+async fn claude(proxy: Option<u16>) -> Result<Quota, String> {
+    let text = std::fs::read_to_string(claude_home().join(".credentials.json"))
         .map_err(|_| format!("absent:{}", crate::i18n::t("没找到 Claude Code 的登录（~/.claude/.credentials.json）")))?;
     let v: Value = serde_json::from_str(strip_bom(&text)).map_err(|e| e.to_string())?;
     let o = v
@@ -380,7 +391,7 @@ async fn claude(proxy: Option<u16>) -> Result<Quota, String> {
 
 // ---------- Codex ----------
 
-fn codex_home() -> PathBuf {
+pub(crate) fn codex_home() -> PathBuf {
     std::env::var("CODEX_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -921,7 +932,7 @@ fn discover_antigravity_sync() -> Result<(u32, String, Vec<(&'static str, u16, b
             });
             let Some((pid, csrf)) = server else {
                 return Err(if installed || !running_pids.is_empty() {
-                    format!("absent:{}", crate::i18n::t("Antigravity 没在运行（打开它后才能读到额度）"))
+                    format!("closed:{}", crate::i18n::t("Antigravity 没在运行（打开它后才能读到额度）"))
                 } else {
                     format!("absent:{}", crate::i18n::t("没找到 Antigravity"))
                 });
@@ -1048,12 +1059,7 @@ fn fnv1a_str(s: &str) -> u64 {
 
 async fn grok(proxy: Option<u16>) -> Result<Quota, String> {
     static GROK_PLAN: OnceLock<Mutex<Option<(u64, u64, String)>>> = OnceLock::new();
-    let dir = std::env::var("GROK_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".grok"));
-    let text = std::fs::read_to_string(dir.join("auth.json"))
+    let text = std::fs::read_to_string(grok_home().join("auth.json"))
         .map_err(|_| format!("absent:{}", crate::i18n::t("没找到 Grok 的登录（需要先用 grok CLI 登录一次）")))?;
     let v: Value = serde_json::from_str(strip_bom(&text)).map_err(|e| e.to_string())?;
     // one entry per sign-in scope; take the first with a non-empty bearer key that hasn't expired
@@ -1389,7 +1395,7 @@ pub async fn query(tool: &str, proxy: Option<u16>, prev: Option<&Quota>) -> Quot
             no_proxy_tools().lock().unwrap().insert(tool.to_string());
             retry_at().lock().unwrap().insert(tool.to_string(), at.saturating_add(60_000));
         }
-        Err(e) if e.starts_with("soon:") || e.starts_with("absent:") => {
+        Err(e) if ["soon:", "absent:", "closed:"].iter().any(|p| e.starts_with(p)) => {
             no_proxy_tools().lock().unwrap().remove(tool);
             retry_at().lock().unwrap().insert(tool.to_string(), at.saturating_add(60_000));
         }
@@ -1415,14 +1421,13 @@ pub async fn query(tool: &str, proxy: Option<u16>, prev: Option<&Quota>) -> Quot
             q.via = if tool == "antigravity" { None } else { proxy };
             q
         }
-        Err(e) if e.starts_with("absent:") => Quota {
-            tool: tool.into(),
-            name,
-            status: "absent".into(),
-            message: Some(e[7..].to_string()),
-            at,
-            ..Default::default()
-        },
+        Err(e) if e.starts_with("absent:") || e.starts_with("closed:") => {
+            let message = Some(e[7..].to_string());
+            match prev.filter(|p| e.starts_with("closed:") && !p.windows.is_empty()) {
+                Some(p) => Quota { status: "closed".into(), message, ..p.clone() },
+                None => Quota { tool: tool.into(), name, status: "absent".into(), message, at, ..Default::default() },
+            }
+        }
         Err(e) => match prev.filter(|p| !p.windows.is_empty()) {
             Some(p) => Quota {
                 status: "stale".into(),

@@ -1,8 +1,9 @@
-//! Live AI sessions (Claude Code), shown in the pill while they work.
+//! Live AI sessions, shown in the pill while they work.
 //!
-//! The hooks tell the start (UserPromptSubmit), a permission prompt (Notification) and the end
-//! (Stop). What they don't tell is followed through the session's transcript (JSON lines) and its
-//! live CLI process:
+//! Claude Code, Codex and Antigravity: `aiwork.rs` reads their own turn state every 2 s and hands
+//! it to `sync_watched`. Grok, and Claude Code versions too old to keep that state: hooks tell the
+//! start (UserPromptSubmit), a permission prompt (Notification) and the end (Stop). What they don't
+//! tell is followed through the session's transcript (JSON lines) and its live CLI process:
 //! - new lines after a permission prompt: the user answered, the session runs again;
 //! - "[Request interrupted by user]" as the last user text line: stopped with Esc (no Stop hook);
 //! - its CLI process exited or its terminal window closed, or nothing written for a long time: the
@@ -15,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::aiwork::Turn;
 use crate::notify::{self, Target};
 use crate::window_ctl::mono_ms;
 use crate::{log, now_ms};
@@ -65,7 +67,14 @@ pub struct Session {
     /// true only when `tool_pid` is verified as a dedicated Claude CLI process (never shared IDE host)
     #[serde(skip)]
     verified_claude_pid: bool,
+    /// the turn as read from the tool's own files (`sync_watched`): it begins and ends there, not
+    /// in `watch`
+    #[serde(skip)]
+    watched: Option<Turn>,
 }
+
+/// Watched turns the user removed from the list, (id, started): not shown again while they run.
+static DISMISSED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 static LIST: Mutex<Vec<Session>> = Mutex::new(Vec::new());
 
@@ -95,14 +104,11 @@ fn file_meta(path: &str) -> (Option<SystemTime>, u64) {
 }
 
 fn publish() {
-    let list = list();
-    notify::emit("agents", list);
+    notify::emit("agents", list());
 }
 
+/// (the page shows them only with `ai.live` on; the done notices need them either way)
 pub fn list() -> Vec<Session> {
-    if !on() {
-        return Vec::new();
-    }
     LIST.lock().unwrap().clone()
 }
 
@@ -211,6 +217,7 @@ pub(crate) fn started_with_pid(
                 pending_end_mono: None,
                 tool_pid,
                 verified_claude_pid,
+                watched: None,
             }),
         }
     }
@@ -277,6 +284,7 @@ pub(crate) fn asking_with_pid(
                 pending_end_mono: None,
                 tool_pid: None,
                 verified_claude_pid: false,
+                watched: None,
             });
         }
         let s = l.iter_mut().find(|s| s.id == id).unwrap();
@@ -316,15 +324,139 @@ pub fn stopped(id: &str) {
     }
 }
 
+/// Removes a session the user dismissed.
+pub fn dismiss(id: &str) {
+    if let Some(s) = LIST.lock().unwrap().iter().find(|s| s.id == id && s.watched.is_some()) {
+        DISMISSED.lock().unwrap().push((s.id.clone(), s.started));
+    }
+    stopped(id);
+}
+
+/// The turns of a tool that keeps their state itself, as they are now: new ones appear, finished
+/// ones go, the others keep their place. Returns (turns no longer at work, turns that just began
+/// to wait for the user).
+pub(crate) fn sync_watched(tool: &str, name: &str, mut turns: Vec<Turn>) -> (Vec<Turn>, Vec<Turn>) {
+    {
+        let mut d = DISMISSED.lock().unwrap();
+        let prefix = format!("{tool}:");
+        d.retain(|(id, at)| !id.starts_with(&prefix) || turns.iter().any(|t| t.id == *id && t.started == *at));
+        turns.retain(|t| !d.iter().any(|(id, at)| t.id == *id && t.started == *at));
+    }
+    let now = now_ms();
+    let mut logs: Vec<String> = Vec::new();
+    let (mut ended, mut asks) = (Vec::new(), Vec::new());
+    let mut changed = false;
+    {
+        let mut l = LIST.lock().unwrap();
+        l.retain(|s| match &s.watched {
+            Some(t) if s.tool == tool && !turns.iter().any(|x| x.id == t.id) => {
+                logs.push(format!("agents: {tool} {} turn over", s.project));
+                ended.push(t.clone());
+                false
+            }
+            _ => true,
+        });
+        changed |= !ended.is_empty();
+        for mut turn in turns {
+            if turn.project.is_empty() {
+                turn.project = name.to_string();
+            }
+            let state = if turn.ask { "ask" } else { "run" };
+            let old = l.iter_mut().find(|s| s.id == turn.id);
+            if turn.ask && old.as_ref().map(|s| s.state != "ask").unwrap_or(true) {
+                asks.push(turn.clone());
+            }
+            match old {
+                Some(s) => {
+                    if s.watched.as_ref() != Some(&turn) {
+                        if s.state != state {
+                            s.state_at = now;
+                        }
+                        s.state = state.into();
+                        s.started = turn.started;
+                        s.project = turn.project.clone();
+                        s.watched = Some(turn);
+                        changed = true;
+                    }
+                }
+                None => {
+                    logs.push(format!("agents: {tool} {} turn started", turn.project));
+                    changed = true;
+                    l.push(Session {
+                        id: turn.id.clone(),
+                        tool: tool.into(),
+                        project: turn.project.clone(),
+                        state: state.into(),
+                        started: turn.started,
+                        state_at: now,
+                        ask: String::new(),
+                        target: Target::None,
+                        transcript: String::new(),
+                        mtime: None,
+                        file_len: 0,
+                        start_len: 0,
+                        ask_len: 0,
+                        state_mono: 0,
+                        active_mono: 0,
+                        last_change_mono: 0,
+                        pending_end_mono: None,
+                        tool_pid: None,
+                        verified_claude_pid: false,
+                        watched: Some(turn),
+                    });
+                }
+            }
+        }
+    }
+    for m in logs {
+        log(m);
+    }
+    if changed {
+        publish();
+    }
+    (ended, asks)
+}
+
+/// A Claude Code turn that didn't run to its end: stopped by the user (Esc), or given up on an API
+/// error. Read from the transcript's last megabyte.
+pub(crate) fn cut_short(transcript: &str) -> bool {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(transcript)?;
+        let start = f.metadata()?.len().saturating_sub(1024 * 1024);
+        f.seek(SeekFrom::Start(start))?;
+        let mut raw = Vec::new();
+        f.read_to_end(&mut raw)?;
+        Ok(raw)
+    };
+    let raw = read().unwrap_or_default();
+    ended_badly(&String::from_utf8_lossy(&raw))
+}
+
+fn ended_badly(tail: &str) -> bool {
+    for line in tail.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("isSidechain") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("assistant") => return v.get("isApiErrorMessage") == Some(&Value::Bool(true)),
+            Some("user") if classify_claude_record(&v).map(|(st, _)| st) == Some(TranscriptState::Interrupted) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Brings the session's terminal / editor window to the front.
 pub fn focus(id: &str) -> Result<(), String> {
-    let t = LIST
+    let (t, watched) = LIST
         .lock()
         .unwrap()
         .iter()
         .find(|s| s.id == id)
-        .map(|s| s.target.clone())
+        .map(|s| (s.target.clone(), s.watched.clone().map(|t| (s.tool.clone(), t.pid))))
         .ok_or_else(|| crate::i18n::t("这个任务已经结束了"))?;
+    let t = watched.map(|(tool, pid)| crate::aiwork::window_of(&tool, pid)).unwrap_or(t);
     if matches!(t, Target::None) {
         return Err(crate::i18n::t("不知道它在哪个窗口里"));
     }
@@ -565,17 +697,17 @@ fn watch() {
         if !on() {
             let had = {
                 let mut l = LIST.lock().unwrap();
-                let non_empty = !l.is_empty();
-                l.clear();
-                non_empty
+                let n = l.len();
+                l.retain(|s| s.watched.is_some());
+                n != l.len()
             };
             if had {
-                notify::emit("agents", Vec::<Session>::new());
+                publish();
             }
             continue;
         }
         // Snapshot sessions outside LIST.lock() so file I/O and Win32 queries never hold the mutex
-        let snap: Vec<Session> = LIST.lock().unwrap().clone();
+        let snap: Vec<Session> = LIST.lock().unwrap().iter().filter(|s| s.watched.is_none()).cloned().collect();
         if snap.is_empty() {
             continue;
         }
@@ -630,6 +762,9 @@ fn watch() {
             let mut l = LIST.lock().unwrap();
             let before = l.len();
             l.retain_mut(|s| {
+                if s.watched.is_some() {
+                    return true;
+                }
                 if let Some((_, snap_state_at, snap_pid, snap_target, outcome)) =
                     outcomes.iter().find(|(id, _, _, _, _)| *id == s.id)
                 {
@@ -770,6 +905,18 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_finished_turns_from_cut_ones() {
+        let done = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Hi"}]}}"#;
+        let esc = r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
+        let err = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"529"}]}}"#;
+        let tail = r#"{"type":"system","subtype":"turn_duration","durationMs":5}"#;
+        assert!(!ended_badly(&format!("{esc}\n{done}\n{tail}\n")));
+        assert!(ended_badly(&format!("{done}\n{esc}\n")));
+        assert!(ended_badly(&format!("{done}\n{err}\n{tail}\n")));
+        assert!(!ended_badly(""));
+    }
 
     #[test]
     fn detects_turn_end_and_tool_loop() {

@@ -15,7 +15,7 @@ wohin jede Verbindung geht und über welchen Proxy-Knoten — und gleich dort fe
   Knotenlatenz wechseln sich ab; was wechselt und wie schnell, ist einstellbar.
 - **KI-Kontingent**: Abo-Nutzung (5-Stunden- / Wochenfenster…) und Rücksetzzeit für Claude Code, Codex, Antigravity und
   Grok, jeder Ring mit dem Logo des Tools.
-- **Laufende KI-Aufgaben**: solange Claude Code arbeitet, zeigt die Kapsel vorne Projekt und bisherige Dauer; sie wird
+- **Laufende KI-Aufgaben**: solange Claude Code, Codex, Antigravity oder Grok arbeitet, zeigt die Kapsel vorne Projekt und bisherige Dauer; sie wird
   orange, wenn es auf deine Freigabe wartet. Auch oben auf der offenen Insel; ein Klick holt sein Terminal nach vorne.
   Abbruch mit Esc oder Schließen des Terminals entfernt es.
 - **Netzwerkdiagnose**: alle 10 s eine leichte Prüfung; zwei Fehlschläge hintereinander lösen eine vollständige Prüfung der
@@ -87,8 +87,8 @@ jederzeit über Einstellungen → Info → „Tour wiederholen“.
   durchsichtig, damit du den verdeckten Tab siehst, und der Klick geht an das Fenster darunter.
 - **Durchklick-Modus**: Die Maus berührt die Insel überhaupt nicht, nur das Tastenkürzel öffnet sie — praktisch, wenn du sie
   nie versehentlich treffen willst.
-- Ist eine Vollbild-App (Spiel, Video) vorne, bleibt die Kapsel sichtbar, klappt aber nie von selbst auf und blockiert keine
-  Klicks; sie lässt sich auch ganz ausblenden.
+- Ist eine Vollbild-App (Spiel, Video) vorne, bleibt die Kapsel sichtbar und blockiert keine Klicks; Darüberfahren öffnet
+  sie (nicht, solange das Spiel den Mauszeiger ausblendet). Automatisches Öffnen lässt sich abschalten, die Kapsel auch ganz ausblenden.
 - Optional „Bei maximiertem Fenster zur Statusleiste verkleinern“: Solange ein maximiertes Fenster vorne ist, wird die
   Kapsel zu einer dünnen Linie und kommt zurück, wenn du das Fenster wechselst.
 
@@ -178,7 +178,7 @@ aktualisieren“ fragt sofort ab (die offiziellen APIs drosseln stark; Claude h�
 - Was die Kapsel anzeigt (Ausgangs-IP, Geschwindigkeit, KI-Kontingentringe, Uhr, CPU / Speicher…), hakst du unter
   Einstellungen → Eingeklappte Ansicht → „Inhalt“ an und sortierst es dort; was nicht passt, landet im letzten Feld und
   wechselt sich ab.
-- Bist du offline, wurde der Systemproxy geändert oder arbeitet Claude Code bzw. wartet auf deine Freigabe, erscheint die
+- Bist du offline, wurde der Systemproxy geändert oder arbeitet ein KI-Tool bzw. wartet auf deine Freigabe, erscheint die
   passende Meldung vorne in der Kapsel; ein Klick öffnet die Diagnose oder wechselt zu diesem Terminal.
 - Geänderte Ausgangs-IP, ein Knoten ohne Antwort oder mit hoher Latenz und Traffic-Spitzen erscheinen kurz 5 Sekunden auf
   der Kapsel (Schalter und Schwellenwerte unter Einstellungen → Netzwerk → „Kurzhinweise“).
@@ -242,9 +242,10 @@ Benachrichtigungen kommen aus drei Quellen, alle lokal gelesen:
   und Symbol; eine Nachricht, die sowohl die Taskleiste blinken lässt als auch eine Benachrichtigung auslöst, zählt einmal.
 - Das Öffnen der App markiert ihre Benachrichtigungen als gelesen und entfernt den roten Punkt; eine, die eintrifft,
   während du diese App nutzt, wird nicht angekündigt.
-- **KI-Fertig-Meldungen**: „Verbinden“ unter Einstellungen → Benachrichtigungen fügt `~/.claude/settings.json` von Claude
-  Code oder `~/.codex/config.toml` von Codex einen Hook hinzu (vorher gesichert, per Klick entfernbar); ist eine Aufgabe
-  fertig oder braucht sie eine Freigabe, meldet er das per `curl` an `127.0.0.1:47900` (mit zufälligem Token).
+- **KI-Fertig-Meldungen**: wenn eine Aufgabe in Claude Code, Codex oder Antigravity fertig ist oder auf dich wartet (Codex:
+  nur fertig). Ihr Status wird auf diesem PC gelesen, ihre Konfiguration bleibt unverändert. Für Grok legt „Verbinden“ unter
+  Einstellungen → Benachrichtigungen die Hook-Datei `~/.grok/hooks/micabar.json` an, die `127.0.0.1:47900` benachrichtigt (mit zufälligem
+  Token). Hooks früherer Versionen in Claude Code / Codex lassen sich dort entfernen.
 
 ## Zwischenablage-Verlauf
 
@@ -280,7 +281,7 @@ Anfragen, die MicaBar selbst stellt:
 | Knotenlatenz | gemessen vom mihomo-Kern gegen `www.gstatic.com/generate_204` | alle 15–60 s (Ressourcenprofil) |
 | gfw-Liste | cdn.jsdelivr.net / raw.githubusercontent.com (Loyalsoldier/v2ray-rules-dat) | täglich, wenn aktiviert |
 | Update-Suche | latest.json von github.com/aileboeth/MicaBar | täglich, wenn aktiviert |
-| KI-Kontingent | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), der lokale Sprachserver von Antigravity | alle 10 Min. (einstellbar), wenn aktiviert; immer über den lokalen Port des Proxy-Clients, nie direkt (kein Port = keine Abfrage) |
+| KI-Kontingent | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), der lokale Sprachserver von Antigravity | alle 10 Min. (einstellbar), solange das Tool offen ist, sonst stündlich; immer über den lokalen Port des Proxy-Clients, nie direkt (kein Port = keine Abfrage) |
 | Netzwerkdiagnose | direkt: die HTTP-Auflösungs-APIs von 119.29.29.29 / 223.5.5.5 (Abfrage von qq.com); über den Proxy: `www.gstatic.com/generate_204`; DNS: eine frische Auflösung von www.baidu.com über den System-DNS; die vollständige Prüfung pingt zusätzlich den Router | wenn aktiviert: eine kleine Anfrage alle 10 s (direkt), alle 30 s über den Proxy und an den DNS; die vollständige Prüfung nur bei Fehlschlägen |
 
 Land / ASN stammen aus den Offline-Datenbanken des Proxy-Clients (`country.mmdb`, `ASN.mmdb`); die IPs der Verbindungen

@@ -482,6 +482,17 @@ fn foreground_is_fullscreen(own: isize, fallback_fg: isize) -> bool {
     }
 }
 
+/// False while the program in front hides the cursor (ShowCursor(FALSE), or an empty cursor).
+/// Windows' own "suppressed" state (touch, or no mouse moved yet) isn't the program's doing.
+fn cursor_shown() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO};
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        GetCursorInfo(&mut ci) == 0 || (ci.flags != 0 && !ci.hCursor.is_null())
+    }
+}
+
 fn cloaked(h: HWND) -> bool {
     let mut v: u32 = 0;
     let hr = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut v as *mut u32 as *mut _, 4) };
@@ -1041,6 +1052,9 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
             h.press_captured = false;
         }
         let game = ws.game.load(Ordering::SeqCst);
+        // over a fullscreen app hovering opens the island only when set so, and never while the game
+        // hides the cursor (aiming, looking around): then the mouse isn't pointing at anything
+        let quiet = game && !(hot.fullscreen_open && (!inside || cursor_shown()));
 
         if ws.hotkey.swap(false, Ordering::SeqCst) {
             if expanded {
@@ -1091,9 +1105,9 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
             } else if alt {
                 // Alt + long press grabs the collapsed pill: don't open meanwhile
                 h.dwell = None;
-            } else if btn || pressed || game {
+            } else if btn || pressed || quiet {
                 // a click went through to the window below (the user meant that window), a window is
-                // being dragged across, or a game owns the screen: don't open until the cursor leaves
+                // being dragged across, or a game owns the mouse: don't open until the cursor leaves
                 h.armed = false;
                 h.dwell = None;
             } else if h.armed {
@@ -1141,7 +1155,7 @@ pub fn hover_loop(app: AppHandle, ws: Arc<WinState>) {
             capture = true;
         }
         // see-through while the cursor rests on the collapsed pill (hover mode)
-        let peek = !expanded && !noting && inside && !alt && !click_mode && !passthrough && !game && hot.peek;
+        let peek = !expanded && !noting && inside && !alt && !click_mode && !passthrough && !quiet && hot.peek;
         if peek != h.peek {
             h.peek = peek;
             let _ = app.emit("peek", peek);

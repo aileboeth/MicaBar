@@ -16,7 +16,7 @@ connexion et par quel nœud proxy — et décider sur-le-champ si elle passe par
   défilent tour à tour ; le contenu et le rythme sont réglables.
 - **Quota IA** : utilisation de l’abonnement (fenêtres de 5 heures / hebdomadaire…) et heure de réinitialisation pour
   Claude Code, Codex, Antigravity et Grok, chaque anneau avec le logo de l’outil.
-- **Tâches IA en cours** : pendant que Claude Code travaille, le début de la capsule affiche le projet et le temps écoulé ;
+- **Tâches IA en cours** : pendant que Claude Code, Codex, Antigravity ou Grok travaille, le début de la capsule affiche le projet et le temps écoulé ;
   elle passe à l’orange quand il attend votre accord. Aussi en haut de l’îlot ouvert ; un clic ramène son terminal au
   premier plan. Interrompre avec Échap ou fermer le terminal le fait disparaître.
 - **Diagnostic réseau** : une sonde légère toutes les 10 s ; deux échecs de suite lancent une vérification complète de la
@@ -89,8 +89,8 @@ quand vous voulez via Réglages → À propos → « Revoir la visite ».
   transparente pour laisser voir l’onglet qu’elle cache, et le clic va à la fenêtre du dessous.
 - **Mode traversant** : la souris ne touche jamais l’îlot, seul le raccourci l’ouvre — pratique pour ne jamais l’activer
   par erreur.
-- Quand une app plein écran (jeu, vidéo) est au premier plan, la capsule reste visible mais ne se déplie jamais toute seule
-  et ne bloque pas les clics ; elle peut aussi être masquée complètement.
+- Quand une app plein écran (jeu, vidéo) est au premier plan, la capsule reste visible et ne bloque pas les clics ; le survol
+  l’ouvre (sauf quand le jeu masque le curseur). On peut aussi désactiver l’ouverture automatique ou la masquer complètement.
 - Option « Réduire en barre indicatrice quand une fenêtre est agrandie » : tant qu’une fenêtre agrandie est au premier
   plan, la capsule devient un trait fin et revient quand vous changez de fenêtre.
 
@@ -180,7 +180,7 @@ barres qui suivent la musique et précédent / lecture-pause / suivant.
 
 - Le contenu de la capsule (IP de sortie, vitesse, anneaux de quota IA, horloge, CPU / mémoire…) se coche et se réordonne
   dans Réglages → Aspect replié → « Contenu » ; ce qui ne tient pas rejoint la dernière case et défile.
-- Quand vous êtes hors ligne, que le proxy système a été modifié, ou que Claude Code travaille ou attend votre accord,
+- Quand vous êtes hors ligne, que le proxy système a été modifié, ou qu’un outil d’IA travaille ou attend votre accord,
   l’alerte correspondante apparaît au début de la capsule ; cliquez dessus pour ouvrir le diagnostic ou passer à ce terminal.
 - Les changements d’IP de sortie, un nœud qui ne répond pas ou ralentit et les pics de trafic s’affichent brièvement
   5 secondes sur la capsule (interrupteurs et seuils dans Réglages → Réseau → « Alertes brèves »).
@@ -245,9 +245,10 @@ Les notifications viennent de trois sources, toutes lues localement :
   propre nom et icône ; un message qui fait clignoter la barre des tâches et déclenche une notification ne compte qu’une fois.
 - Ouvrir l’app marque ses notifications comme lues et efface le point rouge ; une notification qui arrive pendant que vous
   utilisez cette app n’est pas annoncée.
-- **Alertes de fin d’IA** : « Connecter » dans Réglages → Notifications ajoute un hook dans `~/.claude/settings.json` de
-  Claude Code ou `~/.codex/config.toml` de Codex (sauvegarde préalable, retrait en un clic) ; quand une tâche se termine ou
-  attend un accord, il prévient `127.0.0.1:47900` avec `curl` (avec un jeton aléatoire).
+- **Alertes de fin d’IA** : quand une tâche de Claude Code, Codex ou Antigravity se termine ou vous attend (Codex : fin
+  seulement). Leur état est lu sur ce PC, leur configuration n’est pas modifiée. Pour Grok, « Connecter » dans Réglages →
+  Notifications crée le fichier de hook `~/.grok/hooks/micabar.json`, qui prévient `127.0.0.1:47900` (avec un jeton aléatoire).
+  Les hooks ajoutés à Claude Code / Codex par d’anciennes versions se retirent au même endroit.
 
 ## Historique du presse-papiers
 
@@ -284,7 +285,7 @@ requêtes que MicaBar fait de lui-même :
 | Latence des nœuds | mesurée par le noyau mihomo sur `www.gstatic.com/generate_204` | toutes les 15–60 s (profil de ressources) |
 | Liste gfw | cdn.jsdelivr.net / raw.githubusercontent.com (Loyalsoldier/v2ray-rules-dat) | une fois par jour, si activée |
 | Mises à jour | latest.json de github.com/aileboeth/MicaBar | une fois par jour, si activé |
-| Quota IA | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), le serveur de langage local d’Antigravity | toutes les 10 min (réglable), si activé ; toujours via le port local du client proxy, jamais en direct (pas de port = pas de requête) |
+| Quota IA | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), le serveur de langage local d’Antigravity | toutes les 10 min (réglable) quand l’outil est ouvert, sinon toutes les heures ; toujours via le port local du client proxy, jamais en direct (pas de port = pas de requête) |
 | Diagnostic réseau | direct : les API HTTP de résolution de 119.29.29.29 / 223.5.5.5 (requête sur qq.com) ; via le proxy : `www.gstatic.com/generate_204` ; DNS : une résolution neuve de www.baidu.com par le DNS système ; la vérification complète pingue aussi le routeur | si activé : une petite requête toutes les 10 s (direct), toutes les 30 s via le proxy et vers le DNS ; la vérification complète seulement en cas d’échec |
 
 Pays / ASN proviennent des bases hors ligne fournies avec le client proxy (`country.mmdb`, `ASN.mmdb`) ; les IP des

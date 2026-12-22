@@ -523,6 +523,7 @@ pub fn glass_loop(ws: Arc<WinState>, chan: FrameChannel) {
     let mut fail_until: Option<Instant> = None;
     let mut logged_err = false;
     let mut logged_frame_err = false;
+    let mut opened = false;
     let mut was_paused = false;
     let mut line_pause_since: Option<Instant> = None;
     loop {
@@ -644,7 +645,11 @@ pub fn glass_loop(ws: Arc<WinState>, chan: FrameChannel) {
             match Capture::open(cx, cy) {
                 Ok(c) => {
                     let _ = exclude_from_dda(hwnd);
-                    log("glass: desktop duplication started");
+                    crate::perf::count("glass opens", 1);
+                    if !opened || logged_err || logged_frame_err {
+                        opened = true;
+                        log("glass: desktop duplication started");
+                    }
                     logged_err = false;
                     logged_frame_err = false;
                     cap = Some(c);

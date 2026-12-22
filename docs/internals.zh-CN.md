@@ -59,7 +59,7 @@ CGNAT、组播），再用 `SetTcpEntry` 重置它现有的 IPv4 连接。TUN �
 - 窗口是固定大小的透明置顶窗口；胶囊 / 面板由页面绘制，位置用可动画的 CSS 变量（`@property --ix/--iy`）。
 - 后端每 15 ms 读光标位置，按页面报告的胶囊 / 面板矩形（物理像素）决定是否接收鼠标（`set_ignore_cursor_events`）。
   悬停要停留一段时间才展开；按着鼠标键时不展开；离开或在外面点击就收起；点击模式下由页面报告按下事件。
-- 前台窗口铺满显示器 = 全屏（游戏）：不自动展开、点击穿透、磨砂截屏暂停。
+- 前台窗口铺满显示器 = 全屏（游戏）：点击穿透、磨砂截屏暂停；悬停是否展开看 `interaction.fullscreen`（open / pill / hide），光标被游戏隐藏时一律不展开。
 - 页面的 devicePixelRatio 包含 Windows「文本大小」，窗口尺寸由页面按它计算。
 
 ## 磨砂玻璃
@@ -101,6 +101,10 @@ JS 覆写给每个 select / url-test / fallback / load-balance 分组加一个 `
 | Grok | `~/.grok/auth.json`（grok CLI 登录） | `GET cli-chat-proxy.grok.com/v1/billing?format=credits` |
 
 凭据每次查询时读取，只发给该工具自己的服务，不保存、不写日志、不续期（过期时提示打开该工具用一下）。
+「开着」的判断对每个工具一样（`aiwork.rs`，每 2 秒看一次进程）：有 CLI 进程，或桌面程序有可见窗口（只在托盘里不算）；最后一次看到后再保留 1 分钟。
+
+正在跑的任务都只读各家自己的状态：Claude Code 读 `~/.claude/sessions/<pid>.json`（`status` = busy / waiting / idle，`procStart` 用来认进程，`promptedAt` 是开始时间）；Codex 读 `~/.codex/thread_history_<n>.sqlite` 里 `status = inProgress` 的轮次；Antigravity 读 `~/.gemini/antigravity(-cli)/conversation_summaries.db` 的运行状态（步骤状态 9 = 等用户）。取编号、状态、时间和工作目录；早于当前进程启动、或 1 小时没有新动作的视为崩溃残留。一轮结束后确认是真的跑完（没被 Esc 中断、没失败、进程还在）才发「任务完成」。
+
 查询失败时保留上次的数字并标明时间。Antigravity 和 Grok 的接口是按公开的社区资料实现的，还没有在真机上验证过。
 
 ## 正在播放与桌面窗口
@@ -132,10 +136,9 @@ WebView 窗口只有收到鼠标输入后才重绘。两个窗口的 WebView2 �
 收起的胶囊是点击穿透的，点不到）。它们每秒随计时重建，循环动画用按时钟算的负 `animation-delay`（`livePhase()`）接上，
 入场动画只在出现后的 0.5 秒里加（`liveEnter()`）。
 
-**AI 任务**（`agents.rs`）：`UserPromptSubmit` 开始、`Notification`（权限请求）进入「等你确认」、`Stop` 结束；
-钩子不告诉的由 transcript 判断：等待之后 3 秒以上有新行 = 用户已回应；最后一条 user 行是 `[Request interrupted by user`
-= Esc 中断（不会触发 Stop）；窗口关了、运行中 60 分钟 / 等待中 3 小时没有新行 = 结束。点击用钩子来源的窗口
-（`notify::focus_target`）。Codex 只有完成通知，没有开始信号，所以不显示。
+**AI 任务**：Claude Code、Codex、Antigravity 由 `aiwork.rs` 每 2 秒读一次状态，交给 `agents::sync_watched`。`agents.rs` 里
+按钩子 + transcript 跟踪的那套只给 Grok（自己的钩子文件；它也会执行 Claude Code 的钩子，字段是 `sessionId`，据此区分）
+和没有 `status` 字段的旧版 Claude Code 用；本机状态已经能读到的会话，钩子调用直接忽略，不会重复。
 
 **断网诊断**（`netdiag.rs`）：后台直连探测 = 119.29.29.29 / 223.5.5.5 的 HTTP 解析接口（纯 IP，绕开 DNS；要求返回 HTTP
 状态行，TUN 下内核先握手也骗不过），经代理探测 = 本地端口发 `generate_204`；系统代理指向本机端口但没人监听也算失败；这两种都不经过系统 DNS，

@@ -881,20 +881,29 @@ function quotaTitle(q) {
 // ring, one arc per pool (outer = Gemini, inner = Claude / GPT), so a used-up pool never hides the
 // other; each pool's arc is its busier window unless the setting picks the short or long one.
 function ringPill(q) {
-  if (!q.windows?.length || (q.status !== "ok" && q.status !== "stale")) return "";
+  if (!q.windows?.length || !["ok", "stale", "closed"].includes(q.status) || !ringWanted(q.tool)) return "";
   const pools = ringPools(q);
   if (!pools.length) return "";
   const mode = sget(`ai.ring.mode.${q.tool}`, "both");
   const ws = pools.length > 1 ? pools.map((p) => pickWindows(p.ws, mode === "both" ? "max" : mode)[0]) : pools[0].ring;
   const size = Math.max(20, Math.round(sz("pillH") * 0.6));
   const nums = ws.map((w, i) => (i ? `<span class="rg-sub">/${Math.round(usedNow(w))}</span>` : Math.round(usedNow(w)))).join("");
-  return `<span class="ring-item ${q.status}" title="${esc(quotaTitle(q))}">${ringSvg(q, ws, size, ws.length > 1 ? 2.5 : 3)}<span class="mono">${nums}%</span></span>`;
+  return `<span class="ring-item ${q.status === "ok" ? "ok" : "stale"}" title="${esc(quotaTitle(q))}">${ringSvg(q, ws, size, ws.length > 1 ? 2.5 : 3)}<span class="mono">${nums}%</span></span>`;
 }
 
 // ---------- rotating slot (exits per group, now playing, AI quota, speed, latency) ----------
 
 let aiState = [];
+let aiOpen = []; // tools running right now, from the backend
 let media = null;
+
+// Whether a tool's ring belongs in the pill now (ai.ring.show: open | work | always). The same rule
+// for every tool; the AI page always lists them all.
+function ringWanted(tool) {
+  const show = sget("ai.ring.show", "open");
+  if (show === "always" || agents.some((a) => a.tool === tool)) return true;
+  return show === "open" && aiOpen.includes(tool);
+}
 const rot = { key: null, at: 0, anim: false };
 
 // "🚀 代理设置" -> "代理设置"; long names cut to 8 characters
@@ -3172,7 +3181,7 @@ function quotaBars(q, compact, ringed = []) {
 }
 
 function aiCard(q, compact) {
-  const st = q.status === "stale" ? `<span class="q-stale" title="${esc(q.message || "")}">${tr("上次数据 · {0}", ago(q.at))}</span>` : "";
+  const st = q.status === "stale" || q.status === "closed" ? `<span class="q-stale" title="${esc(q.message || "")}">${tr("上次数据 · {0}", ago(q.at))}</span>` : "";
   const ringed = !compact && q.windows?.length ? ringPools(q) : [];
   const bars = q.windows?.length
     ? quotaBars(q, compact, ringed)
@@ -3187,7 +3196,7 @@ function aiCard(q, compact) {
   return `<div class="ai-card ${q.status}">
     <div class="ai-head">${brandIcon(q.tool, 18)}<b>${esc(q.name)}</b>${q.plan ? `<span class="tag">${esc(q.plan)}</span>` : ""}${st}<span class="sp"></span>${!compact && q.source ? `<span class="q-src">${esc(q.source)}</span>` : ""}</div>
     ${body}
-    ${!compact && q.status === "stale" && q.message ? `<div class="q-msg bad">${esc(q.message)}</div>` : ""}
+    ${!compact && (q.status === "stale" || q.status === "closed") && q.message ? `<div class="q-msg${q.status === "stale" ? " bad" : ""}">${esc(q.message)}</div>` : ""}
   </div>`;
 }
 
@@ -3531,7 +3540,7 @@ const ICON = {
 // (Antigravity: Gemini, Claude / GPT; others: one row), columns = windows (5 小时, 每周…), so the
 // block grows by pools, not by windows, and many tools spread sideways instead of downwards.
 function aiMini(q) {
-  const st = q.status === "stale" ? `<span class="q-stale" title="${esc(q.message || "")}">${tr("上次数据 · {0}", ago(q.at))}</span>` : "";
+  const st = q.status === "stale" || q.status === "closed" ? `<span class="q-stale" title="${esc(q.message || "")}">${tr("上次数据 · {0}", ago(q.at))}</span>` : "";
   const head = `<div class="am-head">${brandIcon(q.tool, 16)}<b>${esc(q.name)}</b>${q.plan ? `<span class="tag">${esc(q.plan)}</span>` : ""}${st}</div>`;
   const ws = (q.windows || []).filter((w) => w && w.used != null);
   if (!ws.length) return `<div class="am">${head}<div class="q-msg ${q.status === "error" ? "bad" : ""}">${esc(q.message || tr("暂无数据"))}</div></div>`;
@@ -3735,17 +3744,16 @@ const PILL_ITEM_LABEL = {
 };
 
 const HOURS = Array.from({ length: 24 }, (_, h) => [h, `${String(h).padStart(2, "0")}:00`]);
-const SRC_LABEL = { toast: tr("系统通知"), flash: tr("任务栏闪烁"), popup: tr("程序弹窗"), ai: tr("AI 钩子"), test: tr("测试") };
+const SRC_LABEL = { toast: tr("系统通知"), flash: tr("任务栏闪烁"), popup: tr("程序弹窗"), ai: tr("AI 任务"), test: tr("测试") };
 
 function notifySettingsHtml() {
   // the tools' configs can change outside MicaBar: re-read when the page is built again later
   if (!notifyInfo || !notifyApps || Date.now() - notifyInfoAt > 10_000) loadNotifyInfo();
   const hooks = (notifyInfo?.hooks || []).map((h) => {
-    const state = !h.found ? `${tr("没找到 {0} 的配置文件夹", esc(h.name))}` : h.installed ? tr("已接入：完成任务、等你确认时会通知") : h.conflict ? tr("已有别的 notify 设置，MicaBar 不覆盖") : tr("未接入");
-    const btn = !h.found || (h.conflict && !h.installed) ? ""
-      : h.installed ? `<button class="ghost" data-do="hook" data-tool="${esc(h.tool)}" data-on="0">${tr("移除")}</button>`
-        : hookConfirm === h.tool ? `<button class="primary" data-do="hook" data-tool="${esc(h.tool)}" data-on="1">${tr("确认：修改 {0}（先自动备份）", esc(h.path.replace(/^.*\\(\.[^\\]+\\[^\\]+)$/, "~\\$1")))}</button>`
-          : `<button class="ghost" data-do="hook" data-tool="${esc(h.tool)}" data-on="1">${tr("接入")}</button>`;
+    const state = !h.needed ? tr("以前加的钩子，已经用不上了，可以移除") : h.installed ? tr("已接入") : tr("未接入");
+    const btn = h.installed ? `<button class="ghost" data-do="hook" data-tool="${esc(h.tool)}" data-on="0">${tr("移除")}</button>`
+      : hookConfirm === h.tool ? `<button class="primary" data-do="hook" data-tool="${esc(h.tool)}" data-on="1">${tr("确认：修改 {0}（先自动备份）", esc(h.path.replace(/^.*\\(\.[^\\]+\\[^\\]+)$/, "~\\$1")))}</button>`
+        : `<button class="ghost" data-do="hook" data-tool="${esc(h.tool)}" data-on="1">${tr("接入")}</button>`;
     return `<div class="s-row"><span class="s-label"><span class="s-brand-row">${brandIcon(h.tool, 16)}<span>${esc(h.name)}</span></span><span class="s-note">${state}</span></span>${btn}</div>`;
   }).join("");
   const apps = (notifyApps || []).filter((a) => a.source !== "test").map((a) => {
@@ -3770,8 +3778,9 @@ function notifySettingsHtml() {
     ${sToggle("notify.toast", tr("　读取系统通知"), tr("Telegram、邮件、浏览器等弹出 Windows 通知的程序，能显示发送人和内容"))}
     ${sToggle("notify.flash", tr("　任务栏闪烁和程序自己的弹窗"), tr("微信 4.x 来消息只闪任务栏，只能显示「微信 · N 条新消息」；Telegram 关了系统通知后用自己的小窗提醒，岛上能显示会话、发送人和内容（从它的聊天列表读）"))}
     <div class="m-actions end"><button class="ghost" data-do="notify-test">${tr("发一条测试通知")}</button></div>
-    <div class="s-sub">${tr("AI 完成提醒")}<span class="s-note">${tr("往工具自己的配置里加一个钩子，任务完成或等你批准时通知本机 127.0.0.1:{0}（带随机口令）", notifyInfo?.port ?? 47900)}</span></div>
-    ${hooks || `<div class="s-note">${tr("正在读取…")}</div>`}
+    <div class="s-sub">${tr("AI 完成提醒")}<span class="s-note">${tr("Claude Code、Codex、Antigravity 直接读它们本机的任务状态，不改它们的配置；Grok 要在它的配置里加一个钩子")}</span></div>
+    ${sToggle("notify.aiDone", tr("AI 任务完成或等你确认时提醒"))}
+    ${hooks}
     <div class="s-sub">${tr("各个程序")}<span class="s-note">${tr("发过通知的程序会出现在这里")}</span></div>
     ${apps ? `<div class="na-list">${apps}</div>` : `<div class="s-note">${tr("还没有收到过通知")}</div>`}
   </div>`;
@@ -4030,7 +4039,7 @@ const SET_PAGES = {
     ${sNumber("interaction.hoverDelay", tr("　鼠标停留多久展开"), 0, 2000, 50, "ms")}
     ${sNumber("interaction.holdMs", tr("　长按多久抓起岛"), 150, 1000, 10, "ms", tr("按住面板或胶囊这么久就能拖着甩到左右，往屏幕中间拉开还能拖到别的边；太短的话普通点击也可能被当成长按"))}
     ${sToggle("interaction.passthrough", tr("穿透模式"), tr("鼠标完全不触发，点击穿透到下面的窗口；只能用快捷键打开"))}
-    ${sSelect("interaction.fullscreen", tr("全屏程序（游戏、视频）在前台时"), [["pill", tr("显示胶囊，不自动展开")], ["hide", tr("完全隐藏")]])}
+    ${sSelect("interaction.fullscreen", tr("全屏程序（游戏、视频）在前台时"), [["open", tr("显示胶囊，鼠标停留照常展开")], ["pill", tr("显示胶囊，不自动展开")], ["hide", tr("完全隐藏")]])}
   </div>`,
 
   collapsed: () => `
@@ -4123,7 +4132,7 @@ const SET_PAGES = {
 
   ai: () => `
   <div class="s-sec"><div class="s-title">${tr("AI 额度")}<span class="s-note">${tr("用本机已登录的凭据向各家官方查询，只读，不保存、不外传")}</span></div>
-    ${sToggle("ai.live", tr("正在跑的 AI 任务"), tr("Claude Code 干活时胶囊最前面显示项目名和用时，等你批准时变成橙色；点一下切到它的终端。需要在「通知」里接好 Claude Code 钩子"))}
+    ${sToggle("ai.live", tr("正在跑的 AI 任务"), tr("Claude Code、Codex、Antigravity、Grok 干活时，胶囊最前面显示项目名和用时；点一下切到它的窗口。前三个直接读本机的任务状态，不用设置；Grok 需要在「通知」里接入一次。Claude Code 和 Antigravity 等你确认时会变成橙色"))}
     ${sToggle("ai.on", tr("显示 AI 额度"))}
     ${sToggle("ai.claude", tr("　Claude Code"), "", brandIcon("claude", 16))}
     ${sToggle("ai.codex", tr("　Codex"), tr("需要用 ChatGPT 账号登录的 Codex"), brandIcon("codex", 16))}
@@ -4133,6 +4142,7 @@ const SET_PAGES = {
     ${sNumber("ai.proxyPort", tr("　走哪个代理端口"), 0, 65535, 1, "", tr("0 = 自动用代理软件的端口（Clash 的 mixed/http 端口或系统代理）。额度只经代理查询，找不到端口就不查，绝不直连；Antigravity 只问本机，不出网"))}
   </div>
   <div class="s-sec"><div class="s-title">${tr("额度环")}<span class="s-note">${tr("胶囊和「AI 额度」页里的圆环")}</span></div>
+    ${sSelect("ai.ring.show", tr("什么时候出现在胶囊里"), [["open", tr("工具开着时")], ["work", tr("只在它干活时")], ["always", tr("一直显示")]], tr("对每个工具都一样。没打开的工具每小时才查一次额度，「AI 额度」页里随时都能看到"))}
     ${sSelect("ai.ring.mode.claude", tr("Claude 显示"), RING_MODES, "", brandIcon("claude", 16))}
     ${sSelect("ai.ring.mode.codex", tr("Codex 显示"), RING_MODES, "", brandIcon("codex", 16))}
     ${sSelect("ai.ring.mode.antigravity", tr("Antigravity 显示"), RING_MODES, tr("两组模型（Gemini、Claude / GPT）各有 5 小时和每周额度：胶囊里一个环两圈，外圈 Gemini、内圈 Claude / GPT（选「两圈」时每组显示用得多的那个）；AI 额度页每组一个环"), brandIcon("antigravity", 16))}
@@ -6080,6 +6090,13 @@ listen("media", (e) => {
   if (tab === "home") renderList(true);
   else if (tab === "music") { renderList(); paintMuProgress(); }
 });
+function setAiOpen(l) {
+  aiOpen = l || [];
+  if (document.hidden) { dirtyOnShow = true; return; }
+  renderPill();
+}
+listen("ai-open", (e) => setAiOpen(e.payload));
+invoke("ai_open").then(setAiOpen).catch(() => {});
 // first fetch: draw what is on screen now, not only after the next event
 invoke("ai_get").then((a) => {
   aiState = a || [];

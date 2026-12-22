@@ -1126,9 +1126,11 @@ body[data-mode="manager"] .mu-cover { width: 180px; height: 180px; }
 :root { --viz: #d55181; }
 :root[data-theme="light"] { --viz: #e87ba4; }
 .mviz { display: inline-flex; align-items: center; gap: 3px; height: calc(var(--pill-h) * 0.5); flex: none; }
-.mviz i { display: block; width: 3px; height: 100%; border-radius: 2px; background: var(--viz); transform: scaleY(0.12); transform-origin: center; transition: transform 0.08s linear; }
+.mviz i { display: block; width: 3px; height: 100%; border-radius: 2px; background: var(--viz); transform: scaleY(0.12); transform-origin: center; }
+/* only the big bars glide: a transition makes the browser redraw at the full screen rate, which cost
+   ten times the CPU while a song played in the pill (the levels arrive ~18 times a second anyway) */
 .mviz.big { height: 46px; gap: 5px; margin-top: 12px; }
-.mviz.big i { width: 6px; border-radius: 3px; }
+.mviz.big i { width: 6px; border-radius: 3px; transition: transform 0.08s linear; }
 /* end a process from the system monitor list */
 .sm-app { grid-template-columns: 22px minmax(0, 1fr) 56px 56px 24px; }
 .sm-end { border: none; background: transparent; color: var(--dimmer); width: 22px; height: 22px; border-radius: 6px; cursor: pointer; font-size: 11px; opacity: 0; }

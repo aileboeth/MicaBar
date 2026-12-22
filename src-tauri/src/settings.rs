@@ -19,6 +19,8 @@ pub struct HotSettings {
     /// 0 = saver, 1 = balanced, 2 = smooth
     pub profile: u8,
     pub fullscreen_hide: bool,
+    /// hovering opens the island over a fullscreen app as well
+    pub fullscreen_open: bool,
     pub monitor_cursor: bool,
     pub line_when_maximized: bool,
     pub shape_style_line: bool,
@@ -46,7 +48,9 @@ fn pack_hot(v: &Value) -> u64 {
         "smooth" => 2,
         _ => 1,
     };
-    let fullscreen_hide = v.pointer("/interaction/fullscreen").and_then(|x| x.as_str()) == Some("hide");
+    let fullscreen = v.pointer("/interaction/fullscreen").and_then(|x| x.as_str()).unwrap_or("open");
+    let fullscreen_hide = fullscreen == "hide";
+    let fullscreen_open = fullscreen == "open";
     let monitor_cursor = v.pointer("/general/monitor").and_then(|x| x.as_str()) == Some("cursor");
     let line_when_maximized = v
         .pointer("/shape/lineWhenMaximized")
@@ -63,6 +67,7 @@ fn pack_hot(v: &Value) -> u64 {
         | ((monitor_cursor as u64) << 38)
         | ((line_when_maximized as u64) << 39)
         | ((shape_style_line as u64) << 40)
+        | ((fullscreen_open as u64) << 41)
 }
 
 fn unpack_hot(raw: u64) -> HotSettings {
@@ -76,6 +81,7 @@ fn unpack_hot(raw: u64) -> HotSettings {
         monitor_cursor: (raw >> 38) & 1 != 0,
         line_when_maximized: (raw >> 39) & 1 != 0,
         shape_style_line: (raw >> 40) & 1 != 0,
+        fullscreen_open: (raw >> 41) & 1 != 0,
     }
 }
 
@@ -174,8 +180,9 @@ pub fn defaults() -> Value {
             // hover mode: the collapsed pill turns see-through while the cursor rests on it
             "peek": true,
             "hotkey": "Ctrl+Alt+N",
-            // fullscreen app in front: pill | hide
-            "fullscreen": "pill"
+            // fullscreen app in front: open (hovering opens the island as usual) | pill (shown, never
+            // opens by itself) | hide
+            "fullscreen": "open"
         },
         "shape": {
             // capsule | notch | line
@@ -233,7 +240,7 @@ pub fn defaults() -> Value {
         },
         "ai": {
             "on": true,
-            // running Claude Code sessions in the pill (started by the hooks)
+            // AI tasks at work in the pill (Claude Code / Grok: hooks; Codex, Antigravity: their own files)
             "live": true,
             // minutes between queries (Claude: at least 10)
             "interval": 10,
@@ -247,6 +254,9 @@ pub fn defaults() -> Value {
             // quota rings: which usage window each tool's ring shows (both | first | second | max),
             // colour steps by share used, and the three colours
             "ring": {
+                // a tool's ring stands in the pill: open (while it is running) | work (only while it
+                // works) | always
+                "show": "open",
                 "mode": { "claude": "both", "codex": "both", "antigravity": "both", "grok": "first" },
                 "warn": 60,
                 "crit": 85,
@@ -318,8 +328,10 @@ pub fn defaults() -> Value {
             // recording) | full
             "privacy": "source",
             "followDnd": true,
+            // a note when an AI task finishes or waits for the user (every tool)
+            "aiDone": true,
             "quiet": { "on": false, "from": 23, "to": 8 },
-            // local endpoint for the Claude Code / Codex hooks
+            // local endpoint for Grok's hooks
             "port": 47900,
             // per app key: { "island": bool, "mute": bool }
             "apps": {}
@@ -337,7 +349,9 @@ pub fn defaults() -> Value {
             // 2 = message text hidden by default ("所有的通知都不要显示内容")
             "notifyV": 2,
             // 1 = the clipboard page and its pill icon switched on once (0.2.21)
-            "clipV": 1
+            "clipV": 1,
+            // 1 = hovering opens the island over fullscreen apps too (asked for)
+            "fullscreenV": 1
         },
         "appearance": {
             // auto | glass-dark | glass-light | <preset id> | custom
@@ -428,13 +442,22 @@ fn merge(v: &mut Value, patch: &Value) {
     }
 }
 
+fn parse(raw: &[u8]) -> Option<Value> {
+    serde_json::from_str(std::str::from_utf8(raw).ok()?.trim_start_matches('\u{feff}')).ok()
+}
+
 fn store() -> &'static Mutex<StoreState> {
     static S: OnceLock<Mutex<StoreState>> = OnceLock::new();
     S.get_or_init(|| {
-        let mut v: Value = std::fs::read_to_string(path())
-            .ok()
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_else(|| json!({}));
+        let mut v: Value = match std::fs::read(path()) {
+            Ok(raw) => parse(&raw).unwrap_or_else(|| {
+                // damaged: the next change writes the defaults over it, so keep a copy to repair
+                let _ = std::fs::copy(path(), path().with_file_name("settings.json.bad"));
+                crate::log("settings: settings.json can't be read, kept as settings.json.bad; using the defaults");
+                json!({})
+            }),
+            Err(_) => json!({}),
+        };
         if !v.is_object() {
             v = json!({});
         }
@@ -444,6 +467,7 @@ fn store() -> &'static Mutex<StoreState> {
         let notify_v = v.pointer("/meta/notifyV").and_then(|x| x.as_u64()).unwrap_or(0);
         let old_notify = notify_v < 1;
         let old_clip = v.pointer("/meta/clipV").and_then(|x| x.as_u64()).unwrap_or(0) < 1;
+        let old_fullscreen = v.pointer("/meta/fullscreenV").and_then(|x| x.as_u64()).unwrap_or(0) < 1;
         let d = defaults();
         fill(&mut v, &d);
         let mut migrated = false;
@@ -477,6 +501,14 @@ fn store() -> &'static Mutex<StoreState> {
                 }
             }
             v["meta"]["clipV"] = json!(1);
+            migrated = true;
+        }
+        if old_fullscreen && !fresh {
+            // "pill" was the old default, written into every settings file
+            if v.pointer("/interaction/fullscreen").and_then(|x| x.as_str()) == Some("pill") {
+                v["interaction"]["fullscreen"] = json!("open");
+            }
+            v["meta"]["fullscreenV"] = json!(1);
             migrated = true;
         }
         if old_ring && !fresh {
@@ -615,6 +647,7 @@ mod tests {
         assert!(h.peek);
         assert_eq!(h.profile, 1);
         assert!(!h.fullscreen_hide);
+        assert!(h.fullscreen_open);
         assert!(!h.monitor_cursor);
         assert!(!h.line_when_maximized);
         assert!(!h.shape_style_line);
@@ -640,6 +673,7 @@ mod tests {
         assert!(!h2.peek);
         assert_eq!(h2.profile, 2);
         assert!(h2.fullscreen_hide);
+        assert!(!h2.fullscreen_open);
         assert!(h2.monitor_cursor);
         assert!(h2.line_when_maximized);
         assert!(h2.shape_style_line);

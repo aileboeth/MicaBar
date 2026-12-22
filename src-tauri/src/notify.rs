@@ -2,10 +2,11 @@
 //! - Windows toasts, read from the system's notification database (Telegram, mail, browsers…);
 //! - taskbar flashes through a shell hook (WeChat 4.x signals new messages only that way: no
 //!   toast, no readable window, so only "微信 · N 条新消息" can be shown);
-//! - AI tools: Claude Code hooks / Codex `notify` post to a local port (127.0.0.1 + a token).
+//! - AI tools: `aiwork.rs` sees their turns end; Grok's hooks (and those of old Claude Code / Codex
+//!   versions) post to a local port (127.0.0.1 + a token).
 //! Notes live in memory only (message text is never written to disk or the log).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -651,8 +652,30 @@ fn main_window(pid: u32) -> Option<isize> {
     f.best.map(|(h, _)| h)
 }
 
+/// Processes with a window the user can see or find in the taskbar (visible, titled, no owner).
+pub(crate) fn pids_with_window() -> HashSet<u32> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowTextLengthW, IsWindowVisible, GW_OWNER,
+    };
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && GetWindowTextLengthW(h) > 0 {
+            (*(lp as *mut HashSet<u32>)).insert(window_pid(h as isize));
+        }
+        1
+    }
+    let mut out: HashSet<u32> = HashSet::new();
+    unsafe { EnumWindows(Some(cb), &mut out as *mut _ as LPARAM) };
+    out
+}
+
+/// The main window of a desktop app's process.
+pub(crate) fn app_window(pid: u32) -> Target {
+    main_window(pid).map(|h| Target::Hwnd(h, procinfo::image_path(pid))).unwrap_or(Target::None)
+}
+
 /// (pid -> (parent pid, exe name)) for every process.
-fn process_tree() -> HashMap<u32, (u32, String)> {
+pub(crate) fn process_tree() -> HashMap<u32, (u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -2484,7 +2507,7 @@ struct HostInfo {
     verified_claude_pid: bool,
 }
 
-fn is_claude_node_process(pid: u32) -> bool {
+pub(crate) fn is_claude_node_process(pid: u32) -> bool {
     let Some(cmd) = crate::ai::command_line(pid) else { return false };
     let l = cmd.to_ascii_lowercase();
     // Exclude IDE extension hosts (which host multiple unrelated extensions/tabs)
@@ -2505,7 +2528,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
                 && c.remote.map(|(_, p)| p == our_port).unwrap_or(false)
         })
         .map(|c| c.pid);
-    let Some(mut pid) = pid else {
+    let Some(pid) = pid else {
         log(format!("notify: hook caller (port {peer_port}) not found among connections"));
         return HostInfo {
             target: Target::None,
@@ -2514,7 +2537,15 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
             verified_claude_pid: false,
         };
     };
-    let tree = process_tree();
+    host_of(pid, &process_tree())
+}
+
+/// The terminal / editor window a CLI process runs in.
+pub(crate) fn window_of_process(pid: u32, tree: &HashMap<u32, (u32, String)>) -> Target {
+    host_of(pid, tree).target
+}
+
+fn host_of(mut pid: u32, tree: &HashMap<u32, (u32, String)>) -> HostInfo {
     let mut tool_exe = None;
     let mut tool_pid = None;
     let mut verified_claude_pid = false;
@@ -2534,7 +2565,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
         ) {
             has_shell = true;
         }
-        if tool_pid.is_none() && (lname.starts_with("claude") || lname.starts_with("codex")) {
+        if tool_pid.is_none() && ["claude", "codex", "grok"].iter().any(|t| lname.starts_with(t)) {
             tool_exe = procinfo::image_path(pid);
             tool_pid = process_create_time(pid).map(|ct| (pid, ct));
             verified_claude_pid = lname.starts_with("claude") && tool_pid.is_some();
@@ -2566,7 +2597,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
     }
 
     // 2. PseudoConsole / ConPTY window owned by a terminal window (via EnumWindows + GA_ROOTOWNER, no AttachConsole)
-    if let Some(top) = find_chain_console_owner(&chain, &tree) {
+    if let Some(top) = find_chain_console_owner(&chain, tree) {
         let exe = procinfo::image_path(window_pid(top));
         return HostInfo {
             target: Target::Hwnd(top, exe),
@@ -2578,7 +2609,7 @@ fn client_host(peer_port: u16, our_port: u16) -> HostInfo {
 
     // 3. DefTerm fallback: shell started from Explorer/Win+R handed to Windows Terminal (OpenConsole.exe child of WindowsTerminal.exe)
     if has_shell {
-        if let Some((top, exe)) = find_defterm_window(&tree) {
+        if let Some((top, exe)) = find_defterm_window(tree) {
             return HostInfo {
                 target: Target::Hwnd(top, exe),
                 tool_exe,
@@ -2781,21 +2812,80 @@ fn last_reply(transcript: &str) -> String {
     String::new()
 }
 
+/// Who really sent a hook call. Grok also runs the hooks in Claude Code's settings.json, with its
+/// own camelCase fields: its turns must not be booked as Claude's.
+fn hook_tool<'a>(tool: &'a str, j: &Value) -> &'a str {
+    if tool == "claude" && j.get("session_id").is_none() && j.get("sessionId").is_some() {
+        "grok"
+    } else {
+        tool
+    }
+}
+
+/// "任务完成" for a turn of any AI tool. The reply's first line goes along only when the notes may
+/// show text (never by default).
+pub(crate) fn ai_done(tool: &str, app: &str, id: &str, project: &str, took_ms: Option<u64>, transcript: Option<&Path>, target: Target) {
+    let reply = match transcript {
+        Some(t) if privacy_mode() != "source" => last_reply(&t.to_string_lossy()),
+        _ => String::new(),
+    };
+    *LAST_AI.lock().unwrap() = Some(Instant::now());
+    push(Note {
+        key: tool.into(),
+        app: app.into(),
+        title: project.into(),
+        body: if reply.is_empty() { crate::i18n::t("任务完成") } else { reply },
+        sub: took_ms
+            .map(|ms| crate::tr!("完成 · 用时 {0}", dur_text(Duration::from_millis(ms))))
+            .unwrap_or_else(|| crate::i18n::t("完成")),
+        kind: "done".into(),
+        source: "ai".into(),
+        target,
+        merge: format!("ai|{tool}|{id}"),
+        ..Default::default()
+    });
+}
+
+/// "等你确认" for a turn of any AI tool.
+pub(crate) fn ai_ask(tool: &str, app: &str, id: &str, project: &str, target: Target) {
+    *LAST_AI.lock().unwrap() = Some(Instant::now());
+    push(Note {
+        key: tool.into(),
+        app: app.into(),
+        title: project.into(),
+        body: crate::i18n::t("需要你看一下"),
+        sub: crate::i18n::t("等你确认"),
+        kind: "ask".into(),
+        source: "ai".into(),
+        target,
+        merge: format!("ai|{tool}|ask|{id}"),
+        ..Default::default()
+    });
+}
+
 fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
+    let tool = hook_tool(tool, j);
     let s = |k: &str| j.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let target = host.target;
     let (key, app) = match tool {
         "claude" => ("claude", "Claude Code"),
+        "grok" => ("grok", "Grok"),
         "codex" => ("codex", "Codex"),
         _ => return,
     };
-    let session = s("session_id");
+    let session = if tool == "grok" { s("sessionId") } else { s("session_id") };
+    // a hook installed earlier: the tool's own state already says it all
+    if (tool == "claude" && crate::aiwork::claude_tracks(&session)) || (tool == "codex" && crate::aiwork::codex_tracks()) {
+        return;
+    }
     let project = |cwd: &str| if cwd.is_empty() { app.to_string() } else { project_of(cwd) };
     let source_only = privacy_mode() == "source";
 
-    let notify_on = settings::bool_at("notify.on", true);
+    let notify_on = settings::bool_at("notify.on", true) && settings::bool_at("notify.aiDone", true);
     match (tool, event) {
-        ("claude", "prompt") => {
+        // failed or closed: over, but not done
+        ("grok", "end") => crate::agents::stopped(&session),
+        ("claude" | "grok", "prompt") => {
             {
                 let mut g = STARTS.lock().unwrap();
                 let m = g.get_or_insert_with(HashMap::new);
@@ -2816,7 +2906,7 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
                 host.verified_claude_pid,
             );
         }
-        ("claude", "stop") => {
+        ("claude" | "grok", "stop") => {
             crate::agents::stopped(&session);
             let cwd = s("cwd");
             let took = {
@@ -2825,35 +2915,21 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
                 m.retain(|_, t| t.elapsed() < SESSION_MAP_TTL);
                 m.remove(&session).map(|t| t.elapsed())
             };
+            // Grok may run both its own hook and Claude Code's for the same event
+            let twice = DONE_AT
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&session))
+                .map(|t| t.elapsed() < Duration::from_secs(5))
+                .unwrap_or(false);
             mark_done(&session);
-            if !notify_on {
+            if !notify_on || twice {
                 return;
             }
-            let reply = if source_only {
-                String::new()
-            } else {
-                last_reply(&s("transcript_path"))
-            };
-            *LAST_AI.lock().unwrap() = Some(Instant::now());
-            push(Note {
-                key: key.into(),
-                app: app.into(),
-                icon: host.tool_exe,
-                title: if cwd.is_empty() { app.into() } else { project_of(&cwd) },
-                body: if reply.is_empty() {
-                    crate::i18n::t("任务完成")
-                } else {
-                    reply
-                },
-                sub: took
-                    .map(|d| crate::tr!("完成 · 用时 {0}", dur_text(d)))
-                    .unwrap_or_else(|| crate::i18n::t("完成")),
-                kind: "done".into(),
-                source: "ai".into(),
-                target,
-                merge: format!("ai|claude|{session}"),
-                ..Default::default()
-            });
+            let transcript = s("transcript_path");
+            let project = if cwd.is_empty() { app.into() } else { project_of(&cwd) };
+            ai_done(tool, app, &session, &project, took.map(|d| d.as_millis() as u64), Some(Path::new(&transcript)), target);
         }
         ("claude", "notify") => {
             let ntype = s("notification_type");
@@ -2974,11 +3050,9 @@ fn ai_event(tool: &str, event: &str, j: &Value, host: HostInfo) {
 pub struct HookStatus {
     pub tool: String,
     pub name: String,
-    /// the tool's config folder exists
-    pub found: bool,
     pub installed: bool,
-    /// a different `notify` command is already configured (Codex)
-    pub conflict: bool,
+    /// the tool reports only through this hook; the others' hooks are left from earlier versions
+    pub needed: bool,
     pub path: String,
 }
 
@@ -3012,13 +3086,6 @@ fn hook_url(tool: &str, event: &str) -> String {
 const CLAUDE_EVENTS: [(&str, &str); 3] = [
     ("UserPromptSubmit", "prompt"),
     ("Stop", "stop"),
-    ("Notification", "notify"),
-];
-
-/// Events installed by `set_hook("claude", true)` — intentionally omits `Stop` (turn completion is
-/// tracked via Claude's JSONL transcript in `agents.rs` with zero unwanted completion popups).
-const CLAUDE_INSTALL_EVENTS: [(&str, &str); 2] = [
-    ("UserPromptSubmit", "prompt"),
     ("Notification", "notify"),
 ];
 
@@ -3158,6 +3225,32 @@ pub fn sync_hook_endpoints() {
     let _g = HOOK_EDIT_LOCK.lock().unwrap();
     repair_claude_hooks();
     repair_codex_hook();
+    if grok_installed() {
+        if let Err(e) = write_grok_hooks() {
+            log(format!("notify: refreshing Grok's hook failed: {e}"));
+        }
+    }
+}
+
+/// Grok reads every file in its hooks folder; this one is MicaBar's alone.
+fn grok_hooks() -> PathBuf {
+    crate::ai::grok_home().join("hooks").join("micabar.json")
+}
+
+fn grok_installed() -> bool {
+    std::fs::read_to_string(grok_hooks()).map(|t| is_ours(&t, "grok")).unwrap_or(false)
+}
+
+fn write_grok_hooks() -> Result<(), String> {
+    let on = |event: &str| json!([{ "hooks": [{ "type": "http", "url": hook_url("grok", event) }] }]);
+    let v = json!({ "hooks": {
+        "UserPromptSubmit": on("prompt"),
+        "Stop": on("stop"),
+        "StopFailure": on("end"),
+        "SessionEnd": on("end"),
+    } });
+    let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    settings::atomic_write(&grok_hooks(), (out + "\n").as_bytes()).map_err(|e| e.to_string())
 }
 
 /// True when any MicaBar Claude Code hook is installed (including when `/hooks/Stop` was manually
@@ -3284,25 +3377,25 @@ pub fn hooks_status() -> Vec<HookStatus> {
         .unwrap_or(Value::Null);
     let xc = codex_config();
     let xt = std::fs::read_to_string(&xc).unwrap_or_default();
-    let xs = codex_notify_span(&xt);
-    vec![
-        HookStatus {
-            tool: "claude".into(),
-            name: "Claude Code".into(),
-            found: cs.parent().map(|p| p.is_dir()).unwrap_or(false),
-            installed: claude_installed(&cv),
-            conflict: false,
-            path: cs.display().to_string(),
-        },
-        HookStatus {
-            tool: "codex".into(),
-            name: "Codex".into(),
-            found: xc.parent().map(|p| p.is_dir()).unwrap_or(false),
-            installed: xs.as_ref().map(|(_, _, s)| is_ours(s, "codex")).unwrap_or(false),
-            conflict: xs.as_ref().map(|(_, _, s)| !is_ours(s, "codex")).unwrap_or(false),
-            path: xc.display().to_string(),
-        },
-    ]
+    let ours = codex_notify_span(&xt).map(|(_, _, s)| is_ours(&s, "codex")).unwrap_or(false);
+    let row = |tool: &str, name: &str, installed: bool, needed: bool, path: PathBuf| HookStatus {
+        tool: tool.into(),
+        name: name.into(),
+        installed,
+        needed,
+        path: path.display().to_string(),
+    };
+    let mut out = Vec::new();
+    if crate::ai::grok_home().is_dir() {
+        out.push(row("grok", "Grok", grok_installed(), true, grok_hooks()));
+    }
+    if claude_installed(&cv) {
+        out.push(row("claude", "Claude Code", true, false, cs));
+    }
+    if ours {
+        out.push(row("codex", "Codex", true, false, xc));
+    }
+    out
 }
 
 fn backup_once(p: &Path) {
@@ -3312,10 +3405,24 @@ fn backup_once(p: &Path) {
     }
 }
 
-/// Adds or removes MicaBar's hooks in the tool's own config (backed up once before the first change).
+/// Adds or removes Grok's hook, and removes those earlier versions put into Claude Code's and Codex's
+/// config (backed up once before the first change).
 pub fn set_hook(tool: &str, on: bool) -> Result<String, String> {
     let _g = HOOK_EDIT_LOCK.lock().unwrap();
     match tool {
+        "grok" => {
+            if on {
+                if !crate::ai::grok_home().is_dir() {
+                    return Err(crate::tr!("没找到 {0} 的配置文件夹", "Grok"));
+                }
+                write_grok_hooks()?;
+            } else if grok_installed() {
+                std::fs::remove_file(grok_hooks()).map_err(|e| e.to_string())?;
+            }
+            log(format!("notify: Grok hook {}", if on { "installed" } else { "removed" }));
+            Ok(if on { crate::tr!("已加到 {0}（新开的会话生效）", "Grok") } else { crate::tr!("已从 {0} 移除", "Grok") })
+        }
+        "claude" | "codex" if on => Err(crate::i18n::t("它不用接入，MicaBar 直接读它本机的状态")),
         "claude" => {
             let p = claude_settings();
             if !p.parent().map(|d| d.is_dir()).unwrap_or(false) {
@@ -3362,23 +3469,6 @@ pub fn set_hook(tool: &str, on: bool) -> Result<String, String> {
                     }
                 }
             }
-            if on {
-                for (ev, name) in CLAUDE_INSTALL_EVENTS {
-                    let mut kept = v["hooks"]
-                        .get(ev)
-                        .and_then(|a| a.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    // Claude Code runs hooks through PowerShell, where a bare @- is a parse error;
-                    // -H "Expect:" avoids curl's 100-continue wait on >1KB hook JSON payloads.
-                    let cmd = format!(
-                        "curl.exe -s -m 2 -o NUL -H \"Expect:\" --data-binary \"@-\" \"{}\"",
-                        hook_url("claude", name)
-                    );
-                    kept.push(json!({ "hooks": [{ "type": "command", "command": cmd }] }));
-                    v["hooks"][ev] = Value::Array(kept);
-                }
-            }
             if v["hooks"].as_object().map(|o| o.is_empty()).unwrap_or(false) {
                 if let Some(o) = v.as_object_mut() {
                     o.remove("hooks");
@@ -3386,12 +3476,8 @@ pub fn set_hook(tool: &str, on: bool) -> Result<String, String> {
             }
             let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
             settings::atomic_write(&p, (out + "\n").as_bytes()).map_err(|e| e.to_string())?;
-            log(format!("notify: Claude Code hooks {}", if on { "installed" } else { "removed" }));
-            Ok(if on {
-                crate::i18n::t("已加到 Claude Code（新开的会话生效；已开着的会话里输入 /hooks 看一眼也会生效）")
-            } else {
-                crate::i18n::t("已从 Claude Code 移除")
-            })
+            log("notify: Claude Code hooks removed");
+            Ok(crate::tr!("已从 {0} 移除", "Claude Code"))
         }
         "codex" => {
             let p = codex_config();
@@ -3402,28 +3488,14 @@ pub fn set_hook(tool: &str, on: bool) -> Result<String, String> {
             let has_bom = raw_text.starts_with('\u{feff}');
             let clean_text = raw_text.trim_start_matches('\u{feff}');
             let span = codex_notify_span(clean_text);
-            if let Some((_, _, ref s)) = span {
-                if !is_ours(s, "codex") {
-                    return Err(crate::i18n::t(
-                        "config.toml 里已经有别的 notify 设置，MicaBar 不覆盖它（可以手动合并）",
-                    ));
-                }
-            }
+            let Some((start_idx, end_idx, _)) = span.filter(|(_, _, s)| is_ours(s, "codex")) else {
+                return Ok(crate::tr!("已从 {0} 移除", "Codex"));
+            };
             backup_once(&p);
             let mut lines: Vec<String> = clean_text.lines().map(|s| s.to_string()).collect();
-            if let Some((start_idx, end_idx, _)) = span {
-                lines.drain(start_idx..=end_idx);
-            }
-            if on {
-                // Codex appends the event JSON as the last argument: it becomes --data-binary's value
-                let l = format!(
-                    "notify = [\"curl.exe\", \"-s\", \"-m\", \"2\", \"-o\", \"NUL\", \"-H\", \"Expect:\", \"{}\", \"--data-binary\"]",
-                    hook_url("codex", "done")
-                );
-                lines.insert(0, l);
-            }
+            lines.drain(start_idx..=end_idx);
             let mut out = String::new();
-            if has_bom && (!lines.is_empty() || on) {
+            if has_bom && !lines.is_empty() {
                 out.push('\u{feff}');
             }
             out.push_str(&lines.join("\n"));
@@ -3431,12 +3503,8 @@ pub fn set_hook(tool: &str, on: bool) -> Result<String, String> {
                 out.push('\n');
             }
             settings::atomic_write(&p, out.as_bytes()).map_err(|e| e.to_string())?;
-            log(format!("notify: Codex notify {}", if on { "installed" } else { "removed" }));
-            Ok(if on {
-                crate::i18n::t("已加到 Codex（重新打开 Codex 后生效）")
-            } else {
-                crate::i18n::t("已从 Codex 移除")
-            })
+            log("notify: Codex notify removed");
+            Ok(crate::tr!("已从 {0} 移除", "Codex"))
         }
         _ => Err(crate::i18n::t("未知的工具")),
     }
@@ -3450,6 +3518,7 @@ pub fn start(app: AppHandle) {
     toast_thread();
     ai_server();
     crate::agents::start();
+    crate::aiwork::start();
 }
 
 #[cfg(test)]
@@ -3473,6 +3542,51 @@ mod tests {
             }
         });
         assert!(!claude_installed(&foreign));
+    }
+
+    #[test]
+    fn hooks_come_and_go_without_touching_the_rest() {
+        let d = std::env::temp_dir().join(format!("micabar-test-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (var, sub) in [("CLAUDE_CONFIG_DIR", "claude"), ("CODEX_HOME", "codex"), ("GROK_HOME", "grok")] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+            std::env::set_var(var, d.join(sub));
+        }
+        let ours = "curl.exe --data-binary \"@-\" \"http://127.0.0.1:47900/n/claude/stop?t=x\"";
+        let before = json!({ "model": "opus", "hooks": {
+            "Stop": [{ "hooks": [{ "type": "command", "command": ours }] }, { "hooks": [{ "type": "command", "command": "echo mine" }] }],
+            "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": ours }] }],
+        }, "theme": "auto" });
+        std::fs::write(claude_settings(), before.to_string()).unwrap();
+        let toml = "model = \"x\"\nnotify = [\"other.exe\"]\n[a]\nb = 1\n";
+        std::fs::write(codex_config(), toml).unwrap();
+        let names = |v: Vec<HookStatus>| v.into_iter().map(|h| (h.tool, h.installed, h.needed)).collect::<Vec<_>>();
+        assert_eq!(names(hooks_status()), [("grok".into(), false, true), ("claude".into(), true, false)]);
+
+        set_hook("claude", false).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(claude_settings()).unwrap()).unwrap();
+        assert_eq!(after, json!({ "model": "opus", "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "echo mine" }] }] }, "theme": "auto" }));
+        assert!(set_hook("claude", true).is_err());
+
+        // someone else's notify stays, ours goes
+        set_hook("codex", false).unwrap();
+        assert_eq!(std::fs::read_to_string(codex_config()).unwrap(), toml);
+        std::fs::write(codex_config(), toml.replace("[\"other.exe\"]", "[\"curl.exe\", \"http://127.0.0.1:47900/n/codex/done?t=x\"]")).unwrap();
+        set_hook("codex", false).unwrap();
+        assert_eq!(std::fs::read_to_string(codex_config()).unwrap(), "model = \"x\"\n[a]\nb = 1\n");
+
+        set_hook("grok", true).unwrap();
+        assert_eq!(names(hooks_status()), [("grok".into(), true, true)]);
+        set_hook("grok", false).unwrap();
+        assert!(!grok_hooks().exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grok_calls_through_claude_hooks_are_groks() {
+        assert_eq!(hook_tool("claude", &json!({ "sessionId": "x", "hookEventName": "Stop" })), "grok");
+        assert_eq!(hook_tool("claude", &json!({ "session_id": "x" })), "claude");
+        assert_eq!(hook_tool("codex", &json!({ "sessionId": "x" })), "codex");
     }
 
     #[test]

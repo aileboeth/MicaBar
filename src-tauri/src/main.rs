@@ -2,6 +2,7 @@
 
 mod agents;
 mod ai;
+mod aiwork;
 mod audio;
 mod clipboard;
 mod conn;
@@ -2806,8 +2807,6 @@ fn alert_clear(state: tauri::State<'_, Arc<Shared>>) {
 
 // ---------- AI quota / now playing ----------
 
-/// Proxy port for the AI services: the one set in the settings, else the proxy client's local port
-/// (mixed / http port, or the system proxy's). None = no query at all, never a direct one.
 // ---------- live AI sessions ----------
 
 #[tauri::command]
@@ -2822,7 +2821,13 @@ async fn agents_focus(id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn agents_dismiss(id: String) {
-    agents::stopped(&id);
+    agents::dismiss(&id);
+}
+
+/// The AI tools open right now ("claude", "codex"…); changes arrive as "ai-open" events.
+#[tauri::command]
+fn ai_open() -> Vec<&'static str> {
+    aiwork::open_tools()
 }
 
 // ---------- network diagnosis ----------
@@ -3274,6 +3279,8 @@ async fn firstnet_action(state: tauri::State<'_, Arc<Shared>>, path: String, act
     r
 }
 
+/// Proxy port for the AI services: the one set in the settings, else the proxy client's local port
+/// (mixed / http port, or the system proxy's). None = no query at all, never a direct one.
 fn ai_proxy(sh: &Shared) -> Option<u16> {
     let fixed = settings::num_at("ai.proxyPort", 0.0);
     if (1.0..=65535.0).contains(&fixed) {
@@ -3282,8 +3289,15 @@ fn ai_proxy(sh: &Shared) -> Option<u16> {
     sh.proxy.lock().unwrap().local_port
 }
 
-fn ai_every_ms() -> u64 {
-    (settings::num_at("ai.interval", 10.0).clamp(1.0, 120.0) * 60_000.0) as u64
+/// Time between two queries of a tool: the setting while its ring can be on screen, else hourly (a
+/// closed tool uses up nothing; the AI page has its refresh button).
+fn ai_every_ms(tool: &str) -> u64 {
+    let ms = (settings::num_at("ai.interval", 10.0).clamp(1.0, 120.0) * 60_000.0) as u64;
+    if aiwork::wanted(tool) {
+        ms
+    } else {
+        ms.max(3_600_000)
+    }
 }
 
 /// Asks only the tools that are due (each has its own clock) concurrently; the others keep their last numbers.
@@ -3308,7 +3322,6 @@ async fn ai_round(app: &AppHandle, sh: &Arc<Shared>, manual: bool) {
         }
     }
     let prev = sh.ai.lock().unwrap().clone();
-    let every = ai_every_ms();
     enum Slot {
         Cached(Option<ai::Quota>),
         Pending(&'static str, Option<ai::Quota>, tauri::async_runtime::JoinHandle<ai::Quota>),
@@ -3320,7 +3333,7 @@ async fn ai_round(app: &AppHandle, sh: &Arc<Shared>, manual: bool) {
             continue;
         }
         let p = prev.iter().find(|p| p.tool == tool).cloned().or_else(|| ai::known_quota(tool));
-        if !ai::due(tool, every, manual) {
+        if !ai::due(tool, ai_every_ms(tool), manual) {
             slots.push(Slot::Cached(p));
             continue;
         }
@@ -3465,11 +3478,10 @@ fn ai_refresh(state: tauri::State<'_, Arc<Shared>>) -> Vec<String> {
     }
     state.ai_trigger.store(true, Ordering::SeqCst);
     log("ai: manual refresh");
-    let every = ai_every_ms();
     ai::TOOLS
         .iter()
-        .filter(|(t, _)| settings::bool_at(&format!("ai.{t}"), true) && !ai::due(t, every, true))
-        .map(|(t, n)| format!("{n} {}", fmt_time(ai::next_at(t, every, true)).get(..5).unwrap_or("")))
+        .filter(|(t, _)| settings::bool_at(&format!("ai.{t}"), true) && !ai::due(t, ai_every_ms(t), true))
+        .map(|(t, n)| format!("{n} {}", fmt_time(ai::next_at(t, ai_every_ms(t), true)).get(..5).unwrap_or("")))
         .collect()
 }
 
@@ -3971,6 +3983,7 @@ fn main() {
             traffic_query,
             exit_group_options,
             ai_get,
+            ai_open,
             ai_refresh,
             sysmon_sample,
             sysmon_end,

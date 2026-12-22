@@ -15,7 +15,7 @@ which proxy node — and decide right there whether it goes through the proxy or
   what rotates and how fast is configurable.
 - **AI quota**: subscription usage (5-hour / weekly windows…) and reset times for Claude Code, Codex, Antigravity
   and Grok, each ring with the tool's own mark.
-- **AI tasks at work**: while Claude Code works, the front of the pill shows the project and the time so far; it turns
+- **AI tasks at work**: while Claude Code, Codex, Antigravity or Grok works, the front of the pill shows the project and the time so far; it turns
   orange when it waits for your approval. Also at the top of the open island; one click brings its terminal to the
   front. Interrupting with Esc or closing the terminal clears it.
 - **Network diagnosis**: a light probe every 10 s; two failures in a row run a full check along the chain (adapter →
@@ -84,8 +84,8 @@ Settings → About → "Replay tour".
   you can see the tab it covers, and a click goes to the window below.
 - **Click-through mode**: the mouse can't touch the island at all, only the hotkey opens it — handy when you never
   want to hit it by accident.
-- While a full-screen app (game, video) is in front, the pill stays visible but never auto-expands or blocks clicks;
-  it can also be set to hide completely.
+- While a full-screen app (game, video) is in front, the pill stays visible and never blocks clicks; hovering opens it
+  (not while the game hides the cursor). It can also be set to never auto-expand, or to hide completely.
 - Optional "Shrink to the indicator bar when a window is maximized": while a maximized window is in front, the pill
   becomes a thin line and comes back when you switch away.
 
@@ -167,7 +167,7 @@ mute that app or clear the group.
 
 - What the pill shows (exit IP, speed, AI quota rings, clock, CPU / memory…) is ticked and reordered in Settings →
   Collapsed look → "Content"; items that don't fit join the last cell and take turns.
-- When you're offline, the system proxy was changed, or Claude Code is working or waiting for your approval, the
+- When you're offline, the system proxy was changed, or an AI tool is working or waiting for your approval, the
   matching alert appears at the front of the pill; click it to open the diagnosis or switch to that terminal.
 - Exit IP changes, a node not responding or getting slow, and traffic spikes show briefly on the pill for 5 seconds
   (switches and thresholds in Settings → Network → "Short alerts").
@@ -228,9 +228,10 @@ Notifications come from three places, all read locally:
   and icon; a message that both flashes the taskbar and raises a notification counts once.
 - Opening the app marks its notifications read and clears the red dot; one that arrives while you are using that
   app is not announced.
-- **AI done alerts**: "Connect" in Settings → Notifications adds a hook to Claude Code's `~/.claude/settings.json` or
-  Codex's `~/.codex/config.toml` (backed up first, removable with one click); when a task finishes or needs approval
-  it notifies `127.0.0.1:47900` with `curl` (with a random token).
+- **AI done alerts**: when a Claude Code, Codex or Antigravity task finishes or waits for you (Codex: finishes only).
+  Their task state is read on this PC and their config stays untouched. For Grok, "Connect" in Settings → Notifications
+  adds the hook file `~/.grok/hooks/micabar.json`, which notifies `127.0.0.1:47900` (with a random token). Hooks that
+  earlier versions added to Claude Code / Codex can be removed in the same place.
 
 ## Clipboard history
 
@@ -265,7 +266,7 @@ requests MicaBar makes itself:
 | Node latency | measured by the mihomo core against `www.gstatic.com/generate_204` | every 15–60 s (resource profile) |
 | gfw list | cdn.jsdelivr.net / raw.githubusercontent.com (Loyalsoldier/v2ray-rules-dat) | daily, when enabled |
 | Update check | latest.json of github.com/aileboeth/MicaBar | daily, when enabled |
-| AI quota | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), the local Antigravity language server | every 10 min (configurable), when enabled; always through the proxy client's local port, never direct (no port found = no query) |
+| AI quota | api.anthropic.com (Claude Code), chatgpt.com (Codex), cli-chat-proxy.grok.com (Grok), the local Antigravity language server | every 10 min (configurable) while the tool is open, hourly otherwise; always through the proxy client's local port, never direct (no port found = no query) |
 | Network diagnosis | direct: the HTTP resolve APIs of 119.29.29.29 / 223.5.5.5 (looking up qq.com); through the proxy: `www.gstatic.com/generate_204`; DNS: a fresh lookup of www.baidu.com through the system DNS; a full check also pings the router | when enabled: one small request every 10 s (direct), every 30 s through the proxy and to DNS; the full check only when they fail |
 
 Country / ASN lookups use the offline databases shipped with the proxy client (`country.mmdb`, `ASN.mmdb`);
