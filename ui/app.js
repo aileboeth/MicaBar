@@ -1000,6 +1000,7 @@ function rotateCards(cards, name) {
 // ---------- live activities (front of the pill): AI sessions at work, network trouble ----------
 
 let agents = [];
+const AI_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", grok: "Grok" };
 const diag = { last: null, problem: null, running: false, prog: null };
 let diagSheetOpen = false;
 let diagWant = false; // open the diagnosis sheet once the island has opened
@@ -1047,7 +1048,7 @@ function liveForget(keys) {
 const agentLead = () => agents.find((a) => a.state === "ask") || [...agents].sort((a, b) => a.started - b.started)[0];
 
 function agentsPillTip() {
-  return agents.map((a) => `${tr("{0}：{1}", a.project, a.state === "ask" ? a.ask || tr("等你确认") : tr("运行 ") + elapsed(Date.now() - a.started))}`).join("\n") + tr("\n点一下切到它的窗口");
+  return agents.map((a) => `${tr("{0}：{1}", `${AI_NAME[a.tool] || a.tool} · ${a.project}`, a.state === "ask" ? a.ask || tr("等你确认") : tr("运行 ") + elapsed(Date.now() - a.started))}`).join("\n") + tr("\n点一下切到它的窗口");
 }
 
 function agentsPill() {
@@ -1060,7 +1061,13 @@ function agentsPill() {
   const tail = ask
     ? `<span class="ag-ask">${agents.length === 1 ? tr("等你确认") : `${tr("{0} 个等你", ask)}`}</span>`
     : `<span class="ag-t mono">${elapsed(Date.now() - lead.started)}</span>`;
-  return `<span class="ag-pill ${st}${liveEnter("pill-ag")}" data-ag="${esc(lead.id)}" title="${esc(tip)}"><span class="ag-ic ${st}">${brandIcon(lead.tool, 15)}<i class="ag-orbit"></i></span><span class="ag-name">${name}</span>${tail}</span>`;
+  // every tool at work shows its mark, not only the one that began first
+  const icon = (tool) => {
+    const s = agents.some((a) => a.tool === tool && a.state === "ask") ? "ask" : "run";
+    return `<span class="ag-ic ${s}">${brandIcon(tool, 15)}<i class="ag-orbit"></i></span>`;
+  };
+  const icons = [...new Set([lead.tool, ...agents.map((a) => a.tool)])].map(icon).join("");
+  return `<span class="ag-pill ${st}${liveEnter("pill-ag")}" data-ag="${esc(lead.id)}" title="${esc(tip)}">${icons}<span class="ag-name">${name}</span>${tail}</span>`;
 }
 
 const DG_PATH = {

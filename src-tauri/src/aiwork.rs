@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -324,15 +324,30 @@ fn codex_turns(home: &Path, since: u64, now: u64) -> rusqlite::Result<Vec<Turn>>
 const AG_DONE: i64 = 3;
 const AG_WAITING: i64 = 9;
 
+/// The file a conversation is kept in.
+fn ag_db(dir: &Path, id: &str) -> Option<PathBuf> {
+    let ok = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    ok.then(|| dir.join("conversations").join(format!("{id}.db"))).filter(|p| p.is_file())
+}
+
+/// When a conversation was made and when it was last written (epoch ms). It is written all the time
+/// while it works, unlike its line in the summaries: that one gets its times late, for a new
+/// conversation up to minutes later.
+fn ag_times(dir: &Path, id: &str) -> Option<(u64, u64)> {
+    let ms = |t: std::io::Result<SystemTime>| Some(t.ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64);
+    let p = ag_db(dir, id)?;
+    let db = std::fs::metadata(&p).ok()?;
+    let written = ms(db.modified())?;
+    let mut wal = p.into_os_string();
+    wal.push("-wal");
+    // (an empty one says nothing: just opening the file to read it makes one)
+    let wal = std::fs::metadata(wal).ok().filter(|m| m.len() > 0).and_then(|m| ms(m.modified()));
+    Some((ms(db.created()).unwrap_or(written), written.max(wal.unwrap_or(0))))
+}
+
 /// The states of a conversation's latest steps, newest first.
 fn ag_steps(dir: &Path, id: &str) -> Vec<i64> {
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        return Vec::new();
-    }
-    let p = dir.join("conversations").join(format!("{id}.db"));
-    if !p.is_file() {
-        return Vec::new();
-    }
+    let Some(p) = ag_db(dir, id) else { return Vec::new() };
     let read = || -> rusqlite::Result<Vec<i64>> {
         let c = open_db(&p)?;
         let mut st = c.prepare("SELECT status FROM steps ORDER BY idx DESC LIMIT 12")?;
@@ -374,8 +389,18 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Conversations at work in one Antigravity data folder (the app's or the agy CLI's).
-fn ag_turns(dir: &Path, app: bool, since: u64, now: u64) -> rusqlite::Result<Vec<Turn>> {
+/// Whether agy was started for one task (`-p`, or fed by another program): it runs exactly as long
+/// as that task.
+fn ag_one_task(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|a| {
+        let name = a.trim_start_matches('-');
+        a.starts_with('-') && matches!(name.split('=').next(), Some("p" | "print" | "prompt" | "input-format" | "output-format"))
+    })
+}
+
+/// Conversations at work in one Antigravity data folder (the app's or the agy CLI's). `since` = start
+/// of the longest running process, `one_task` = of the longest running one-task agy.
+fn ag_turns(dir: &Path, app: bool, since: u64, one_task: Option<u64>, now: u64) -> rusqlite::Result<Vec<Turn>> {
     let p = dir.join("conversation_summaries.db");
     if !p.is_file() {
         return Ok(Vec::new());
@@ -398,17 +423,20 @@ fn ag_turns(dir: &Path, app: bool, since: u64, now: u64) -> rusqlite::Result<Vec
         if app && source.ends_with("_CLI") {
             continue;
         }
-        let modified = ai::iso_ms(&modified).unwrap_or(0);
-        if modified < since || now.saturating_sub(modified) >= QUIET_MS {
+        // times not known yet are written as year 1
+        let known = |t: &str| ai::iso_ms(t).filter(|t| (1_500_000_000_000..=now).contains(t));
+        let Some((made, written)) = ag_times(dir, &id).or_else(|| known(&modified).map(|t| (t, t))) else { continue };
+        if written < since || now.saturating_sub(written) >= QUIET_MS {
             continue;
         }
         let ask = ag_steps(dir, &id).contains(&AG_WAITING);
         let busy = status.ends_with("_RUNNING") || status.ends_with("_BUSY");
-        // idle but "not fully": only something left in the background, unless it waits for the user
-        if !busy && !ask {
+        // idle but "not fully": something runs in the background. A one-task agy waits for that and
+        // goes on; otherwise the turn is over (a dev server left running, say)
+        if !busy && !ask && !one_task.map(|t| written >= t).unwrap_or(false) {
             continue;
         }
-        let started = ai::iso_ms(&input).filter(|t| *t <= now).unwrap_or(modified);
+        let started = known(&input).unwrap_or(made);
         out.push(Turn { id: format!("antigravity:{id}"), project: ag_project(&uris), started, ask, ..Default::default() });
     }
     Ok(out)
@@ -491,7 +519,14 @@ fn poll_turns(procs: &[Proc], poll: &mut Poll) {
     let mut ag: rusqlite::Result<Vec<Turn>> = Ok(Vec::new());
     for (kind, sub) in [(Kind::App, "antigravity"), (Kind::Cli, "antigravity-cli")] {
         let Some(since) = oldest_start(procs, "antigravity", Some(kind)) else { continue };
-        ag = match (ag, ag_turns(&gemini.join(sub), kind == Kind::App, slack(since), now)) {
+        let one_task = procs
+            .iter()
+            .filter(|p| kind == Kind::Cli && p.tool == "antigravity" && p.kind == kind)
+            .filter(|p| ai::command_line(p.pid).map(|c| ag_one_task(&c)).unwrap_or(false))
+            .filter_map(|p| notify::process_create_time(p.pid))
+            .min()
+            .map(|t| slack(unix_ms(t)));
+        ag = match (ag, ag_turns(&gemini.join(sub), kind == Kind::App, slack(since), one_task, now)) {
             (Ok(mut a), Ok(b)) => {
                 a.extend(b);
                 Ok(a)
@@ -620,7 +655,7 @@ mod tests {
     fn live_look() {
         let mut known = HashMap::new();
         let mut poll = Poll::default();
-        for _ in 0..12 {
+        for _ in 0..30 {
             let t0 = std::time::Instant::now();
             let procs = find_procs(&notify::process_tree(), &mut known);
             let windows = notify::pids_with_window();
@@ -733,13 +768,51 @@ mod tests {
         .unwrap();
         let s = Connection::open(d.join("conversations").join("ask.db")).unwrap();
         s.execute_batch("CREATE TABLE steps(idx integer, status integer); INSERT INTO steps VALUES (0,3),(1,9);").unwrap();
-        let mut t = ag_turns(&d, true, 0, NOW).unwrap();
+        let mut t = ag_turns(&d, true, 0, None, NOW).unwrap();
         t.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(t.len(), 2, "{t:?}");
         assert_eq!((t[0].id.as_str(), t[0].ask), ("antigravity:ask", true));
         assert_eq!((t[1].id.as_str(), t[1].ask, t[1].project.as_str()), ("antigravity:run", false, "my app"));
         assert_eq!(t[1].started, ai::iso_ms("2026-12-22T10:45:00.5Z").unwrap());
-        assert!(ag_turns(&d, true, NOW, NOW).unwrap().is_empty(), "nothing from before the process");
+        let later = now_ms() + 10_000;
+        assert!(ag_turns(&d, true, later, None, later).unwrap().is_empty(), "nothing from before the process");
+
+        // a one-task agy that waits for its background command is still at work
+        let ids = |v: Vec<Turn>| {
+            let mut v: Vec<String> = v.into_iter().map(|t| t.id.trim_start_matches("antigravity:").to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(ag_turns(&d, false, 0, Some(0), NOW).unwrap()), ["ask", "bg", "cli", "run"]);
+        assert_eq!(ids(ag_turns(&d, false, 0, Some(NOW), NOW).unwrap()), ["ask", "cli", "run"]);
+
+        // the first turn of a new conversation: no times in the summaries yet, only its file has them
+        let now = now_ms();
+        c.execute_batch(
+            r#"DELETE FROM conversation_summaries;
+               INSERT INTO conversation_summaries VALUES
+               ('new','CASCADE_RUN_STATUS_RUNNING','','','0001-01-01 00:00:00+00:00','0001-01-01 00:00:00+00:00',0,'',1),
+               ('gone','CASCADE_RUN_STATUS_RUNNING','','','0001-01-01 00:00:00+00:00','0001-01-01 00:00:00+00:00',0,'',1);"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("conversations").join("new.db"), b"").unwrap();
+        let t = ag_turns(&d, false, now - 60_000, None, now + 60_000).unwrap();
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert!(t[0].id == "antigravity:new" && t[0].started.abs_diff(now) < 10_000, "{t:?}");
+        // left "running" by an agy that was killed, while a later one runs; reading it (which leaves
+        // an empty -wal) doesn't bring it back
+        std::fs::write(d.join("conversations").join("new.db-wal"), b"").unwrap();
+        assert!(ag_turns(&d, false, now + 10_000, None, now + 60_000).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tells_one_task_agy_from_an_open_one() {
+        for c in ["agy.exe -p hello", "\"C:\\x\\agy.exe\" --input-format stream-json --mode plan", "agy --print=hi"] {
+            assert!(ag_one_task(c), "{c}");
+        }
+        for c in ["agy.exe", "agy.exe --conversation abc -i hello", "agy.exe --print-timeout 5s", "agy usage"] {
+            assert!(!ag_one_task(c), "{c}");
+        }
     }
 }

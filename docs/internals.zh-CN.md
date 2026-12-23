@@ -136,7 +136,10 @@ WebView 窗口只有收到鼠标输入后才重绘。两个窗口的 WebView2 �
 收起的胶囊是点击穿透的，点不到）。它们每秒随计时重建，循环动画用按时钟算的负 `animation-delay`（`livePhase()`）接上，
 入场动画只在出现后的 0.5 秒里加（`liveEnter()`）。
 
-**AI 任务**：Claude Code、Codex、Antigravity 由 `aiwork.rs` 每 2 秒读一次状态，交给 `agents::sync_watched`。`agents.rs` 里
+**AI 任务**：Claude Code、Codex、Antigravity 由 `aiwork.rs` 每 2 秒读一次状态，交给 `agents::sync_watched`。
+Antigravity 的摘要表写得慢：新对话的第一轮，时间一栏可能几分钟都是 0001 年，所以是否还在写、何时开始看对话自己的
+`conversations/<id>.db`（和非空的 `-wal`）的文件时间；`agy -p` 这类一次性任务中途等后台命令时会变成 IDLE + `not_fully_idle`，
+仍算在干活。几个工具一起干活时，胶囊里每个工具的图标都显示。`agents.rs` 里
 按钩子 + transcript 跟踪的那套只给 Grok 用（自己的钩子文件；它也会执行 Claude Code 的钩子，字段是 `sessionId`，据此区分）；
 本机状态已经能读到的会话，钩子调用直接忽略，不会重复。以前版本写进 Claude Code / Codex 配置的钩子，启动时由
 `notify::drop_old_hooks` 移除（只动自己那几条，先备份一次）：MicaBar 没开或回得慢（`curl -m 2`）时，它们会在

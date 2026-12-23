@@ -51,6 +51,7 @@
 /* docked to a side: only the marks */
 #island.vertical .ag-name, #island.vertical .ag-t, #island.vertical .ag-ask, #island.vertical .dg-txt, #island.vertical .dg-t { display: none; }
 #island.vertical .ag-pill, #island.vertical .dg-pill { padding: 0 3px; }
+#island.vertical .ag-pill { flex-direction: column; height: auto; padding: 3px; }
 
 /* ---------- open island: chips in the top bar ---------- */
 
